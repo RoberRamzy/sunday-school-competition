@@ -1,6 +1,6 @@
 export const DEFAULT_GROUP_ID = "00000000-0000-4000-8000-000000000001";
 export const groupIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-export type CompetitionGroup = { id: string; name: string };
+export type CompetitionGroup = { id: string; name: string; archivedAt?: string | null };
 
 export function groupHome(groupId?: string) {
   return groupId && groupId !== DEFAULT_GROUP_ID ? `/groups/${groupId}` : "/";
@@ -14,7 +14,8 @@ export function overallBoardPath(groupId?: string) {
   return groupId && groupId !== DEFAULT_GROUP_ID ? `/leaderboards/all/${groupId}` : "/leaderboards/all";
 }
 
-export type Grade = { id: string; name: string };
+export type Grade = { id: string; name: string; archivedAt?: string | null; groupArchived?: boolean };
+export const gradeAvailable = (grade: Grade) => !grade.archivedAt && !grade.groupArchived;
 export type Theme = "classic" | "christmas";
 export type Principal = {
   id: string;
@@ -27,7 +28,7 @@ export type Language = "en" | "ar";
 export type Translate = (en: string, ar: string) => string;
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public blockers?: string[]) {
     super(message);
   }
 }
@@ -48,7 +49,8 @@ export async function apiResponse(path: string, init?: RequestInit) {
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     const detail = Array.isArray(body?.message) ? body.message.join(" ") : body?.message;
-    throw new ApiError(response.status, typeof detail === "string" ? detail : "");
+    const blockers = Array.isArray(body?.blockers) ? body.blockers.filter((key: unknown) => typeof key === "string") : undefined;
+    throw new ApiError(response.status, typeof detail === "string" ? detail : "", blockers);
   }
   return response;
 }
@@ -69,7 +71,24 @@ export function errorText(error: unknown, t: Translate, credentials = false) {
     if (error.status === 401 && credentials) return t("Those details didn’t match. Check them and try again.", "البيانات غير مطابقة. تحقق منها وحاول مرة أخرى.");
     if (error.status === 401) return t("Your session ended. Please sign in again.", "انتهت جلستك. سجل الدخول مرة أخرى.");
     if (error.status === 403) return t("You don’t have permission for this action.", "ليس لديك صلاحية تنفيذ هذا الإجراء.");
-    if (error.status === 409 && !credentials) return t(error.message || "This record has changed. Refresh and try again.", "تغير السجل. حدّث الصفحة وحاول مرة أخرى.");
+    if (error.status === 409 && !credentials) {
+      if (error.blockers?.length) {
+        const labels: Record<string, string> = {
+          students: t("students", "طلاب"), servants: t("staff assignments", "تعيينات الخدام"),
+          questions: t("questions", "أسئلة"), competitions: t("competitions", "مسابقات"), attempts: t("attempts", "محاولات"),
+          grades: t("grades", "صفوف"), staff: t("staff accounts", "حسابات خدام"),
+          leaderboard: t("a published leaderboard", "لوحة ترتيب منشورة"),
+        };
+        const links = new Intl.ListFormat(t("en", "ar")).format(error.blockers.map(key => labels[key] ?? key));
+        return t(`This record is linked to ${links}. Archive it to preserve those records.`, `هذا السجل مرتبط بما يلي: ${links}. يمكنك أرشفته للاحتفاظ بهذه السجلات.`);
+      }
+      const translations: Record<string, string> = {
+        "Close linked open or scheduled competitions before archiving.": "أغلق المسابقات المرتبطة المفتوحة أو المجدولة قبل الأرشفة.",
+        "Restore the competition group first": "استعد مجموعة المسابقة أولاً.",
+        "Restore the archived grade first": "استعد الصف المؤرشف أولاً.",
+      };
+      return t(error.message || "This record has changed. Refresh and try again.", translations[error.message] ?? "تغير السجل. حدّث الصفحة وحاول مرة أخرى.");
+    }
     if (error.status === 400) return t("Check the information you entered and try again.", "تحقق من المعلومات التي أدخلتها وحاول مرة أخرى.");
   }
   return t("We couldn’t reach the service. Check your connection and try again.", "تعذر الاتصال بالخدمة. تحقق من اتصالك وحاول مرة أخرى.");

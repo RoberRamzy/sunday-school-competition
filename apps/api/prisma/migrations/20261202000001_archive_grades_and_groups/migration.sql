@@ -1,0 +1,2 @@
+ALTER TABLE "CompetitionGroup" ADD COLUMN "archivedAt" TIMESTAMPTZ(3);
+ALTER TABLE "Grade" ADD COLUMN "archivedAt" TIMESTAMPTZ(3);

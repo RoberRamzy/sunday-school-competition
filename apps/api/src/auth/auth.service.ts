@@ -4,6 +4,7 @@ import type { Request } from 'express';
 import { Database } from '../database/database.module';
 import { checkPassword, digest, hashPassword, randomToken } from './credentials';
 import { audit, DEFAULT_GROUP_ID, Principal } from './principal';
+import { lockGroup } from './group-lifecycle';
 
 export const cookieName = 'sid';
 
@@ -40,7 +41,8 @@ export class AuthService {
     await this.throttle('student-ip', ip, 180, 60);
     const throttleScope = input.activationCode === undefined ? 'student-login' : 'student-activation';
     await this.throttle(throttleScope, input.studentId, 8, 600);
-    const where = { id: input.studentId, gradeId: input.gradeId, grade: { groupId: input.groupId ?? DEFAULT_GROUP_ID } };
+    const groupId = input.groupId ?? DEFAULT_GROUP_ID;
+    const where = { id: input.studentId, gradeId: input.gradeId, grade: { groupId, archivedAt: null, group: { archivedAt: null } } };
     const student = await this.db.student.findFirst({ where, include: { grade: { select: { groupId: true } } } });
     const invalid = () => new UnauthorizedException('Invalid credentials');
     if (input.activationCode !== undefined) {
@@ -49,6 +51,7 @@ export class AuthService {
       const pinHash = await hashPassword(input.pin);
 
       return this.db.$transaction(async (tx) => {
+        if ((await lockGroup(tx, groupId)).archivedAt) throw invalid();
         const consumed = await tx.student.updateMany({
           where: { ...where, status: 'PENDING_ACTIVATION', activationCodeHash: student.activationCodeHash },
           data: { status: 'ACTIVE', pinHash, activationCodeHash: null, activationCodeUsedAt: new Date() },
@@ -65,6 +68,7 @@ export class AuthService {
       throw invalid();
     }
     return this.db.$transaction(async (tx) => {
+      if ((await lockGroup(tx, groupId)).archivedAt) throw invalid();
       await tx.$queryRaw`SELECT id FROM "Student" WHERE id = ${input.studentId}::uuid FOR UPDATE`;
       const current = await tx.student.findFirst({ where, include: { grade: { select: { groupId: true } } } });
       if (current?.status !== 'ACTIVE' || current.pinHash !== student?.pinHash) throw invalid();
@@ -157,7 +161,10 @@ export class AuthService {
 
   async grades(ip: string, groupId = DEFAULT_GROUP_ID) {
     await this.throttle('roster', ip, 240, 60);
-    return this.db.grade.findMany({ where: { groupId }, select: { id: true, name: true }, orderBy: { name: 'asc' } });
+    return this.db.grade.findMany({
+      where: { groupId, archivedAt: null, group: { archivedAt: null } },
+      select: { id: true, name: true }, orderBy: { name: 'asc' },
+    });
   }
 
   async competitionEntry(id: string) {
@@ -170,7 +177,7 @@ export class AuthService {
   async roster(gradeId: string, ip: string, groupId = DEFAULT_GROUP_ID) {
     await this.throttle('roster', ip, 240, 60);
     return this.db.student.findMany({
-      where: { gradeId, grade: { groupId }, status: { not: 'SUSPENDED' } },
+      where: { gradeId, grade: { groupId, archivedAt: null, group: { archivedAt: null } }, status: { not: 'SUSPENDED' } },
       select: { id: true, displayLabel: true },
       orderBy: { displayLabel: 'asc' },
     });

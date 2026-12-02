@@ -1,16 +1,17 @@
 "use client";
 
 import { useEffect, useState, type FormEvent } from "react";
-import { api, json, errorText, type Grade, type Language, type Translate } from "../api";
+import { api, gradeAvailable, json, errorText, type Grade, type Language, type Translate } from "../api";
 import { displayDate } from "../competition";
 import { DeleteConfirmation } from "./delete-confirmation";
+import { RecordLifecycle } from "./record-lifecycle";
 
 type Servant = {id: string; fullName: string; username: string; status: "ACTIVE" | "SUSPENDED"; gradeIds: string[]};
 
 type Staff = Omit<Servant, "gradeIds"> & {role: "SUPER_ADMIN" | "SERVANT"};
 type SetupCode = {username: string; setupCode: string; expiresAt: string};
 
-export function Administration({ t, language, currentStaffId }: { t: Translate; language: Language; currentStaffId: string }) {
+export function Administration({ t, language, currentStaffId, groupArchived }: { t: Translate; language: Language; currentStaffId: string; groupArchived: boolean }) {
   const [accounts, setAccounts] = useState<Staff[]>([]);
   const [deleting, setDeleting] = useState<Staff | null>(null);
   const [deleted, setDeleted] = useState(false);
@@ -86,10 +87,17 @@ export function Administration({ t, language, currentStaffId }: { t: Translate; 
     {notice && <p role="status">{t("Changes saved.","تم حفظ التغييرات.")}</p>}
     <h2>{t("Grades","الصفوف")}</h2>
     <form className="form-stack" onSubmit={e=>save(e,"grades")}>
-      <label>{t("Grade to manage","الصف المطلوب تعديله")}<select value={gradeId} onChange={e=>setGradeId(e.target.value)}><option value="">{t("New grade","صف جديد")}</option>{grades.map(g=><option key={g.id} value={g.id}>{g.name}</option>)}</select></label>
+      <label>{t("Grade to manage","الصف المطلوب تعديله")}<select value={gradeId} disabled={busy} onChange={e=>setGradeId(e.target.value)}><option value="">{t("New grade","صف جديد")}</option>{grades.map(g=><option key={g.id} value={g.id}>{g.name}{g.archivedAt ? t(" (archived)", " (مؤرشف)") : ""}</option>)}</select></label>
       <label>{t("Grade name","اسم الصف")}<input key={gradeId} name="name" required defaultValue={grade?.name} /></label>
-      <button disabled={busy} className="button primary">{t("Save grade","حفظ الصف")}</button>
+      <button disabled={busy || (groupArchived && !grade)} className="button primary">{t("Save grade","حفظ الصف")}</button>
     </form>
+    {grade && <RecordLifecycle key={grade.id} record={grade} path={`/admin/grades/${grade.id}`} kind="grade" t={t} disabled={busy}
+      onChange={action => {
+        if (action === "delete") setGradeId("");
+        setNotice(true);
+        void refresh().catch(setError);
+      }}/>}
+    {groupArchived && <p className="note">{t("Restore this group to add grades or staff.", "استعد هذه المجموعة لإضافة صفوف أو خدام.")}</p>}
     <h2>{t("Servants","الخدام")}</h2>
     <label>{t("Servant to manage","الخادم المطلوب تعديله")}
       <select value={staffId} disabled={busy} onChange={event => {
@@ -104,9 +112,9 @@ export function Administration({ t, language, currentStaffId }: { t: Translate; 
       <label>{t("Full name","الاسم بالكامل")}<input name="fullName" required defaultValue={servant?.fullName}/></label>
       <label>{t("Username","اسم المستخدم")}<input name="username" required defaultValue={servant?.username} dir="auto" autoComplete="off" aria-describedby="servant-username-note"/></label>
       <p id="servant-username-note" className="note">{t("Use 3–64 characters. Arabic and English names with spaces are accepted.", "استخدم من ٣ إلى ٦٤ حرفًا. يمكن استخدام الأسماء العربية والإنجليزية مع المسافات.")}</p>
-      <fieldset><legend>{t("Assigned grades","الصفوف المسندة")}</legend>{grades.map(g=><label key={g.id} style={{display:"flex",alignItems:"center",gap:8}}><input style={{width:"auto"}} type="checkbox" name="gradeIds" value={g.id} defaultChecked={servant?.gradeIds.includes(g.id)}/>{g.name}</label>)}</fieldset>
+      <fieldset><legend>{t("Assigned grades","الصفوف المسندة")}</legend>{grades.filter(g => gradeAvailable(g) || servant?.gradeIds.includes(g.id)).map(g=><label key={g.id} style={{display:"flex",alignItems:"center",gap:8}}><input style={{width:"auto"}} type="checkbox" name="gradeIds" value={g.id} defaultChecked={servant?.gradeIds.includes(g.id)}/>{g.name}{g.archivedAt ? t(" (archived)", " (مؤرشف)") : ""}</label>)}</fieldset>
       {servant && <label>{t("Account status","حالة الحساب")}<select name="status" defaultValue={servant.status}><option value="ACTIVE">{t("Active","نشط")}</option><option value="SUSPENDED">{t("Suspended","موقوف")}</option></select></label>}
-      <button disabled={busy} className="button primary">{staffId ? t("Save servant","حفظ الخادم") : t("Create servant and generate code","إنشاء حساب الخادم وإصدار رمز")}</button>
+      <button disabled={busy || (groupArchived && !staffId)} className="button primary">{staffId ? t("Save servant","حفظ الخادم") : t("Create servant and generate code","إنشاء حساب الخادم وإصدار رمز")}</button>
     </form>
     {servant?.status === "ACTIVE" && <div className="panel form-stack">
       {confirmReset ? <>

@@ -4,6 +4,7 @@ import { randomInt } from 'node:crypto';
 import type { z } from 'zod';
 import { audit, groupOf, lockStaff, requireGrade, StaffPrincipal } from '../auth/principal';
 import type { Principal } from '../auth/principal';
+import { lockActiveGroup, requireActiveGrades } from '../auth/group-lifecycle';
 import { Database } from '../database/database.module';
 import { databaseTime, effectiveStatus } from './competition-data';
 import { answerInput, snapshotInput } from './competition.input';
@@ -49,7 +50,9 @@ export class AttemptService {
 
   async start(actor: StudentPrincipal, competitionId: string) {
     return this.db.$transaction(async (tx) => {
+      await lockActiveGroup(tx, groupOf(actor));
       const student = await lockStudent(tx, actor.id);
+      await requireActiveGrades(tx, groupOf(actor), [student.gradeId]);
       const competition = await lockCompetition(tx, competitionId, true);
       if (competition.groupId !== groupOf(actor)) throw new NotFoundException('Competition was not found');
       const current = await tx.attempt.findFirst({

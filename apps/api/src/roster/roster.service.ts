@@ -3,11 +3,14 @@ import { Prisma } from '@prisma/client';
 import { Workbook } from 'exceljs';
 import { z } from 'zod';
 import { digest, randomToken } from '../auth/credentials';
-import { audit, gradeScope, groupOf, lockStaff, requireGrade, StaffPrincipal } from '../auth/principal';
+import { audit, DEFAULT_GROUP_ID, gradeScope, groupOf, lockStaff, requireGrade, StaffPrincipal } from '../auth/principal';
+import { lockActiveGroup, lockGroup, requireActiveGrades } from '../auth/group-lifecycle';
 import { Database, isDatabaseError } from '../database/database.module';
 import { servantInput, servantPatch, studentImport, studentInput, studentPatch } from './roster.input';
 
 const studentFields = { id: true, gradeId: true, fullName: true, displayLabel: true, status: true } as const;
+const lifecycleFields = { id: true, name: true, archivedAt: true } as const;
+type LifecycleAction = 'archive' | 'restore' | 'delete';
 const servantFields = {
   id: true, fullName: true, username: true, status: true, grades: { select: { gradeId: true } },
 } as const;
@@ -27,45 +30,110 @@ export class RosterService {
   constructor(private readonly db: Database) {}
 
   groups() {
-    return this.db.competitionGroup.findMany({ select: { id: true, name: true }, orderBy: { name: 'asc' } });
+    return this.db.competitionGroup.findMany({ select: lifecycleFields, orderBy: { name: 'asc' } });
   }
 
-  async createGroup(actor: StaffPrincipal, name: string) {
+  async saveGroup(actor: StaffPrincipal, name: string, id?: string) {
     try {
       return await this.db.$transaction(async tx => {
         await lockStaff(tx, actor);
-        const group = await tx.competitionGroup.create({ data: { name } });
-        await audit(tx, actor, 'COMPETITION_GROUP_CREATED', { groupId: group.id });
+        const group = id
+          ? await tx.competitionGroup.update({ where: { id }, data: { name }, select: lifecycleFields })
+          : await tx.competitionGroup.create({ data: { name }, select: lifecycleFields });
+        await audit(tx, actor, id ? 'COMPETITION_GROUP_UPDATED' : 'COMPETITION_GROUP_CREATED', { groupId: group.id });
         return group;
       });
     } catch (error) {
       if (isDatabaseError(error, 'P2002')) throw new ConflictException('A competition group already has this name');
+      if (isDatabaseError(error, 'P2025')) throw new NotFoundException('Competition group was not found');
       throw error;
     }
   }
 
   async grades(actor: StaffPrincipal) {
     const ids = await gradeScope(this.db, actor);
-    return this.db.grade.findMany({
+    const grades = await this.db.grade.findMany({
       where: { groupId: groupOf(actor), id: ids ? { in: ids } : undefined },
-      select: { id: true, name: true },
+      select: { ...lifecycleFields, group: { select: { archivedAt: true } } },
       orderBy: { name: 'asc' },
     });
+    return grades.map(({ group, ...grade }) => ({ ...grade, groupArchived: group.archivedAt !== null }));
   }
 
   async saveGrade(actor: StaffPrincipal, name: string, id?: string) {
     try {
       return await this.db.$transaction(async (tx) => {
         await lockStaff(tx, actor);
+        if (!id) await lockActiveGroup(tx, groupOf(actor));
         const grade = id
-          ? await tx.grade.update({ where: { id, groupId: groupOf(actor) }, data: { name }, select: { id: true, name: true } })
-          : await tx.grade.create({ data: { name, groupId: groupOf(actor) }, select: { id: true, name: true } });
+          ? await tx.grade.update({ where: { id, groupId: groupOf(actor) }, data: { name }, select: lifecycleFields })
+          : await tx.grade.create({ data: { name, groupId: groupOf(actor) }, select: lifecycleFields });
         await audit(tx, actor, id ? 'GRADE_UPDATED' : 'GRADE_CREATED', { gradeId: grade.id });
         return grade;
       });
     } catch (error) {
       if (isDatabaseError(error, 'P2002')) throw new ConflictException('A grade already has this name');
       if (isDatabaseError(error, 'P2025')) throw new NotFoundException('Grade was not found');
+      throw error;
+    }
+  }
+
+  async changeLifecycle(actor: StaffPrincipal, entity: 'grade' | 'group', id: string, action: LifecycleAction) {
+    const groupId = entity === 'group' ? id : groupOf(actor);
+    try {
+      await this.db.$transaction(async tx => {
+        await lockStaff(tx, actor);
+        const group = await lockGroup(tx, groupId, true);
+        const grade = entity === 'grade'
+          ? await tx.grade.findUnique({ where: { id, groupId }, select: lifecycleFields })
+          : null;
+        if (entity === 'grade' && !grade) throw new NotFoundException('Grade was not found');
+
+        if (action === 'delete') {
+          if (grade) {
+            const { _count } = await tx.grade.findUniqueOrThrow({
+              where: { id }, select: { _count: { select: {
+                students: true, servants: true, questions: true, competitions: true, attempts: true,
+              } } },
+            });
+            const blockers = Object.keys(_count).filter(key => _count[key as keyof typeof _count] > 0);
+            if (blockers.length) {
+              throw new ConflictException({ message: 'Grade has linked records.', blockers });
+            }
+            await tx.grade.delete({ where: { id } });
+          } else {
+            if (id === DEFAULT_GROUP_ID) throw new ConflictException('The default competition group cannot be deleted.');
+            const { _count, leaderboard } = await tx.competitionGroup.findUniqueOrThrow({
+              where: { id }, select: { _count: { select: { grades: true, staff: true, competitions: true } },
+                leaderboard: { select: { published: true } } },
+            });
+            const blockers = Object.keys(_count).filter(key => _count[key as keyof typeof _count] > 0);
+            if (leaderboard?.published) blockers.push('leaderboard');
+            if (blockers.length) {
+              throw new ConflictException({ message: 'Group has linked records.', blockers });
+            }
+            await tx.overallLeaderboard.deleteMany({ where: { groupId } });
+            await tx.competitionGroup.delete({ where: { id } });
+          }
+        } else {
+          const archivedAt = grade ? grade.archivedAt : group.archivedAt;
+          if ((archivedAt !== null) === (action === 'archive')) return;
+          const [clock] = await tx.$queryRaw<{ now: Date }[]>`SELECT clock_timestamp() AS now`;
+          if (action === 'archive' && await tx.competition.count({
+            where: { groupId, status: { in: ['ACTIVE', 'SCHEDULED'] }, closesAt: { gt: clock.now },
+              ...(grade && { grades: { some: { gradeId: id } } }) },
+          })) {
+            throw new ConflictException('Close linked open or scheduled competitions before archiving.');
+          }
+          const data = { archivedAt: action === 'archive' ? clock.now : null };
+          if (grade) await tx.grade.update({ where: { id }, data });
+          else await tx.competitionGroup.update({ where: { id }, data });
+        }
+        const event = { archive: 'ARCHIVED', restore: 'RESTORED', delete: 'DELETED' }[action];
+        await audit(tx, actor, (grade ? 'GRADE_' : 'COMPETITION_GROUP_') + event, { groupId, ...(grade && { gradeId: id }) });
+      });
+    } catch (error) {
+      if (isDatabaseError(error, 'P2003')) throw new ConflictException('This record acquired a linked record. Refresh and try again.');
       throw error;
     }
   }
@@ -89,7 +157,9 @@ export class RosterService {
     try {
       return await this.db.$transaction(async (tx) => {
         await lockStaff(tx, actor);
+        await lockActiveGroup(tx, groupOf(actor));
         await requireGrade(tx, actor, data.gradeId);
+        await requireActiveGrades(tx, groupOf(actor), [data.gradeId]);
         const student = await tx.student.create({ data, select: studentFields });
         await audit(tx, actor, 'STUDENT_CREATED', { studentId: student.id, gradeId: student.gradeId });
         return student;
@@ -105,11 +175,16 @@ export class RosterService {
     try {
       return await this.db.$transaction(async (tx) => {
         await lockStaff(tx, actor);
+        const group = await lockGroup(tx, groupOf(actor));
         await this.lockStudents(tx, [id]);
         const original = await tx.student.findUnique({ where: { id } });
         if (!original) throw new NotFoundException('Student was not found');
         await requireGrade(tx, actor, original.gradeId);
-        if (input.gradeId && input.gradeId !== original.gradeId) await requireGrade(tx, actor, input.gradeId);
+        if (input.gradeId && input.gradeId !== original.gradeId) {
+          if (group.archivedAt) throw new ConflictException('Restore the competition group first');
+          await requireGrade(tx, actor, input.gradeId);
+          await requireActiveGrades(tx, group.id, [input.gradeId]);
+        }
         if (input.status === 'ACTIVE' && !original.pinHash) {
           throw new BadRequestException('Activate the student with an activation handout first');
         }
@@ -142,7 +217,9 @@ export class RosterService {
     try {
       return await this.db.$transaction(async (tx) => {
         await lockStaff(tx, actor);
+        await lockActiveGroup(tx, groupOf(actor));
         await requireGrade(tx, actor, gradeId);
+        await requireActiveGrades(tx, groupOf(actor), [gradeId]);
         const grade = await tx.grade.findUnique({ where: { id: gradeId }, select: { id: true } });
         if (!grade) throw new NotFoundException('Grade was not found');
         const labels = students.map((row) => row.displayLabel);
@@ -191,7 +268,9 @@ export class RosterService {
   async handout(actor: StaffPrincipal, gradeId: string, studentIds: string[]) {
     return this.db.$transaction(async (tx) => {
       await lockStaff(tx, actor);
+      await lockActiveGroup(tx, groupOf(actor));
       await requireGrade(tx, actor, gradeId);
+      await requireActiveGrades(tx, groupOf(actor), [gradeId]);
       await this.lockStudents(tx, studentIds);
       const roster = await tx.student.findMany({ where: { id: { in: studentIds } }, select: studentFields });
       if (roster.length !== studentIds.length || roster.some((student) => student.gradeId !== gradeId)) {
@@ -233,15 +312,25 @@ export class RosterService {
 
   async saveServant(actor: StaffPrincipal, input: z.infer<typeof servantInput> | z.infer<typeof servantPatch>, id?: string) {
     const { gradeIds, ...fields } = input;
-    const assignments = gradeIds?.map((gradeId) => ({ gradeId }));
     const suspended = 'status' in fields && fields.status === 'SUSPENDED';
     try {
       return await this.db.$transaction(async (tx) => {
         await lockStaff(tx, actor);
         const groupId = groupOf(actor);
+        const group = await lockGroup(tx, groupId);
+        if (id && gradeIds) {
+          await tx.$queryRaw`SELECT id FROM "AdminUser" WHERE id = ${id}::uuid AND role = 'SERVANT' FOR UPDATE`;
+        }
+        const existing = id && gradeIds ? await tx.servantGrade.findMany({
+          where: { servantId: id, servant: { groupId, role: 'SERVANT' } }, select: { gradeId: true },
+        }) : [];
         if (gradeIds && await tx.grade.count({ where: { id: { in: gradeIds }, groupId } }) !== new Set(gradeIds).size) {
           throw new ForbiddenException('Grade is outside this competition group');
         }
+        const added = gradeIds?.filter(gradeId => !existing.some(grade => grade.gradeId === gradeId)) ?? [];
+        if ((!id || added.length) && group.archivedAt) throw new ConflictException('Restore the competition group first');
+        await requireActiveGrades(tx, groupId, added);
+        const assignments = gradeIds?.map(gradeId => ({ gradeId }));
         const setup = id ? undefined : servantSetupCode();
         const servant = id
           ? await tx.adminUser.update({

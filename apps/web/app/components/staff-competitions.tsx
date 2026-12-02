@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { api, errorText, json, type Grade, type Language, type Translate } from "../api";
+import { api, errorText, gradeAvailable, json, type Grade, type Language, type Translate } from "../api";
 import { displayDate, statusText, type StaffCompetition } from "../competition";
 import { CompetitionEditor } from "./competition-editor";
 import { DeleteConfirmation } from "./delete-confirmation";
@@ -12,7 +12,7 @@ import { Icon } from "./ui-icon";
 
 type Action = "activate" | "close" | "reopen" | "publish" | "archive";
 
-export function StaffCompetitions({ admin, language, t }: { admin: boolean; language: Language; t: Translate }) {
+export function StaffCompetitions({ admin, language, t, groupArchived }: { admin: boolean; language: Language; t: Translate; groupArchived: boolean }) {
   const [competitions, setCompetitions] = useState<StaffCompetition[] | null>(null);
   const [grades, setGrades] = useState<Grade[]>([]);
   const [detail, setDetail] = useState<StaffCompetition | null>(null);
@@ -128,9 +128,10 @@ export function StaffCompetitions({ admin, language, t }: { admin: boolean; lang
   };
   const playable = detail?.status === "ACTIVE" || detail?.status === "SCHEDULED" || detail?.status === "OPEN";
   const canManage = admin || detail?.canManage;
+  const entryBlocked = groupArchived || grades.some(grade => !gradeAvailable(grade) && detail?.grades.some(link => link.gradeId === grade.id));
   return <section>
     <div className="card-heading"><h1>{t("Competitions", "المسابقات")}</h1>
-      {!detail && !editing && grades.length > 0 && <button className="button primary" disabled={busy} type="button" onClick={edit}><Icon name="plus" size={17}/>{t("Create competition", "إنشاء مسابقة")}</button>}
+      {!detail && !editing && grades.some(gradeAvailable) && <button className="button primary" disabled={busy || groupArchived} type="button" onClick={edit}><Icon name="plus" size={17}/>{t("Create competition", "إنشاء مسابقة")}</button>}
     </div>
     <p className="subtle section-description">{t("Set up competitions, monitor attempts, and publish results.", "أعد المسابقات وتابع المحاولات وانشر النتائج.")}</p>
     {deleted && <p className="notice success" role="status">{t("Competition deleted.", "تم حذف المسابقة.")}</p>}
@@ -157,14 +158,17 @@ export function StaffCompetitions({ admin, language, t }: { admin: boolean; lang
         </div>}
         {canManage && <div className="record-actions">
           <button className="button" type="button" disabled={busy} onClick={edit}>{t("Edit competition", "تعديل المسابقة")}</button>
-          {detail.status === "DRAFT" && <button className="button primary" type="button" disabled={busy} onClick={() => setAction("activate")}>{actionText.activate}</button>}
+          {detail.status === "DRAFT" && <button className="button primary" type="button" disabled={busy || entryBlocked} onClick={() => setAction("activate")}>{actionText.activate}</button>}
           {playable && <button className="button" type="button" disabled={busy} onClick={() => setAction("close")}>{actionText.close}</button>}
-          {detail.status === "CLOSED" && <button className="button" type="button" disabled={busy} aria-expanded={action === "reopen"} onClick={() => { setActionError(""); setAction("reopen"); }}>{actionText.reopen}</button>}
+          {detail.status === "CLOSED" && <button className="button" type="button" disabled={busy || entryBlocked} aria-expanded={action === "reopen"} onClick={() => { setActionError(""); setAction("reopen"); }}>{actionText.reopen}</button>}
           {(detail.status === "CLOSED" || detail.status === "ARCHIVED") && !detail.publishedAt && <button className="button primary" type="button" disabled={busy} onClick={() => setAction("publish")}>{actionText.publish}</button>}
           {detail.status === "CLOSED" && <button className="button" type="button" disabled={busy} onClick={() => setAction("archive")}>{actionText.archive}</button>}
           <button className="button danger" type="button" disabled={busy} onClick={() => setDeleting(true)}>{t("Delete competition", "حذف المسابقة")}</button>
           {detail.publishedAt && <span className="status" data-status="ACTIVE">{t("Published", "منشورة")}</span>}
         </div>}
+        {canManage && entryBlocked && (detail.status === "DRAFT" || detail.status === "CLOSED") && <p className="note">
+          {t("Restore the group and any archived eligible grades to open this competition.", "استعد المجموعة والصفوف المؤهلة المؤرشفة لفتح هذه المسابقة.")}
+        </p>}
         {!canManage && <p className="note">{t("Managing this competition requires access to every eligible grade.", "تتطلّب إدارة هذه المسابقة صلاحية الوصول إلى جميع الصفوف المؤهلة.")}</p>}
         {action && <form className="submit-confirm form-stack" onSubmit={runAction} key={action}>
           <p>{actionHelp[action]}</p>

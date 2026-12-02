@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useId, useState, type FormEvent } from "react";
 import { api, apiResponse, errorText, json, type Grade, type Language, type Translate } from "../api";
 import { displayDate, statusText, type StaffCompetition } from "../competition";
 import { Icon } from "./ui-icon";
@@ -22,9 +22,12 @@ export function CompetitionMonitor({ competition, grades, admin, language, t }: 
   const [rows, setRows] = useState<StudentRow[] | null>(null);
   const [counts, setCounts] = useState<Monitoring["counts"] | null>(null);
   const [gradeId, setGradeId] = useState("");
-  const [review, setReview] = useState<{ student: StudentRow; attempt: AttemptReview } | null>(null);
+  const reviewId = useId();
+  const [reviewStudent, setReviewStudent] = useState<StudentRow | null>(null);
+  const [review, setReview] = useState<AttemptReview | null>(null);
+  const [reviewError, setReviewError] = useState<unknown>(null);
   const [action, setAction] = useState<ReviewAction | null>(null);
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
 
@@ -52,17 +55,36 @@ export function CompetitionMonitor({ competition, grades, admin, language, t }: 
     return () => controller.abort();
   }, [view, load]);
 
+  useEffect(() => {
+    if (saved && !busy) document.getElementById(`${reviewId}-trigger-${saved}`)?.focus();
+  }, [saved, busy, reviewId]);
+
+  function closeReview(restoreFocus = true) {
+    if (restoreFocus && reviewStudent) document.getElementById(`${reviewId}-trigger-${reviewStudent.studentId}`)?.focus();
+    setReviewStudent(null);
+    setReview(null);
+    setReviewError(null);
+    setAction(null);
+  }
+
   async function inspect(student: StudentRow) {
     if (!student.attemptId) return;
+    if (reviewStudent?.studentId === student.studentId) {
+      closeReview();
+      return;
+    }
+    setReviewStudent(student);
+    setReview(null);
+    setReviewError(null);
     setBusy(true);
     setAction(null);
-    setSaved(false);
+    setSaved(null);
     setError(null);
     try {
       const attempt = await api<AttemptReview>(`/admin/attempts/${student.attemptId}`);
-      setReview({ student, attempt });
+      setReview(attempt);
     } catch (error) {
-      setError(error);
+      setReviewError(error);
     } finally {
       setBusy(false);
     }
@@ -70,24 +92,30 @@ export function CompetitionMonitor({ competition, grades, admin, language, t }: 
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!review || !action) return;
+    if (!review || !reviewStudent || !action) return;
     const reason = String(new FormData(event.currentTarget).get("reason")).trim();
-    if (!reason) return;
-    setError(null);
+    if (!reason) {
+      const field = event.currentTarget.elements.namedItem("reason") as HTMLTextAreaElement;
+      field.setCustomValidity(t("Enter a reason.", "أدخل السبب."));
+      field.reportValidity();
+      return;
+    }
+    setReviewError(null);
     setBusy(true);
     try {
-      const path = `/admin/attempts/${review.attempt.id}`;
+      const path = `/admin/attempts/${review.id}`;
       if (action === "exclude" || action === "restore") {
         await api(`${path}/leaderboard-exclusion`, json("PUT", { excluded: action === "exclude", reason }));
       } else {
         await api(`${path}/${action}`, json("POST", { reason }));
       }
-      setSaved(true);
+      setSaved(reviewStudent.studentId);
       setAction(null);
       await load(view);
+      setReviewStudent(null);
       setReview(null);
     } catch (error) {
-      setError(error);
+      setReviewError(error);
     } finally {
       setBusy(false);
     }
@@ -113,8 +141,8 @@ export function CompetitionMonitor({ competition, grades, admin, language, t }: 
     }
   }
 
-  const events = review?.attempt.auditEvents ?? review?.attempt.events ?? [];
-  const canSetExclusion = review?.attempt.status === "SUBMITTED" || review?.attempt.status === "TIMED_OUT";
+  const events = review?.auditEvents ?? review?.events ?? [];
+  const canSetExclusion = review?.status === "SUBMITTED" || review?.status === "TIMED_OUT";
   const exclusionLabel = t("Excluded from competition leaderboard", "مستبعد من لوحة ترتيب المسابقة");
   const reviewActionText: Record<ReviewAction, string> = {
     flag: t("Save flag", "حفظ التنبيه"),
@@ -129,14 +157,54 @@ export function CompetitionMonitor({ competition, grades, admin, language, t }: 
     [t("Completed", "اكتملت"), counts.completed],
     [t("Timed out", "انتهى الوقت"), counts.timedOut],
   ] as const : [];
+  const reviewPanel = reviewStudent && <div className="attempt-review form-stack" id={reviewId}
+        role="region" aria-labelledby={`${reviewId}-heading`}>
+      <h3 id={`${reviewId}-heading`}><bdi>{reviewStudent.displayLabel}</bdi></h3>
+      {reviewError ? <p className="notice error" role="alert">{errorText(reviewError, t)}</p> : null}
+      {!review && !reviewError && <p role="status">{t("Loading attempt…", "جارٍ تحميل المحاولة…")}</p>}
+      {review && <>
+        <p>{statusText(review.status, t)}</p>
+        {review.leaderboardExcluded && <p className="note">{exclusionLabel}</p>}
+        <dl className="review-dates">
+          <div><dt>{t("Started", "بدأت")}</dt><dd>{displayDate(review.startedAt, language)}</dd></div>
+          <div><dt>{t("Deadline", "وقت الانتهاء")}</dt><dd>{displayDate(review.expiresAt, language)}</dd></div>
+          <div><dt>{t("Finished", "اكتملت")}</dt><dd>{displayDate(review.finishedAt ?? review.submittedAt, language)}</dd></div>
+        </dl>
+        <h4>{t("Audit events", "سجل الأحداث")}</h4>
+        {events.length ? <ul className="audit-events">{events.map((event, index) => <li key={event.id ?? index}>
+          <bdi>{event.eventType}</bdi> · <bdi>{displayDate(event.createdAt, language)}</bdi>
+          {event.metadataJson?.reason && <p className="note" dir="auto">{event.metadataJson.reason}</p>}
+        </li>)}</ul> : <p className="note">{t("No audit events to display.", "لا توجد أحداث لعرضها.")}</p>}
+        {action && <form className="form-stack" onSubmit={save}>
+          {action === "exclude" && <p className="note">{t(
+            "This removes the score from every view of this competition’s leaderboard. The student keeps their score and their points in the across-competition leaderboard.",
+            "تُزال النتيجة من جميع لوحات ترتيب هذه المسابقة. يحتفظ الطالب بنتيجته وبنقاطه في لوحة الترتيب العامة.",
+          )}</p>}
+          {action === "restore" && <p className="note">{t("The score will appear again in this competition’s leaderboard.", "ستظهر النتيجة مرة أخرى في لوحة ترتيب هذه المسابقة.")}</p>}
+          <label>{t("Reason", "السبب")}<textarea name="reason" required onInput={event => event.currentTarget.setCustomValidity("")} maxLength={500} rows={3} dir="auto" disabled={busy}/></label>
+          <div className="record-actions">
+            <button className="button primary" disabled={busy}>{reviewActionText[action]}</button>
+            <button className="button" type="button" disabled={busy} onClick={() => setAction(null)}>{t("Cancel", "إلغاء")}</button>
+          </div>
+        </form>}
+        {!action && <div className="record-actions">
+          <button className="button" type="button" disabled={busy} onClick={() => setAction("flag")}>{t("Flag attempt", "وضع تنبيه على المحاولة")}</button>
+          {review.canReplace && <button className="button" type="button" disabled={busy} onClick={() => setAction("authorize-replacement")}>{t("Authorize replacement", "السماح بمحاولة بديلة")}</button>}
+          {canSetExclusion && (review.leaderboardExcluded
+            ? <button className="button" type="button" disabled={busy} onClick={() => setAction("restore")}>{reviewActionText.restore}</button>
+            : <button className="button" type="button" disabled={busy} onClick={() => setAction("exclude")}>{reviewActionText.exclude}</button>)}
+          <button className="button" type="button" disabled={busy} onClick={() => closeReview()}>{t("Close review", "إغلاق المراجعة")}</button>
+        </div>}
+      </>}
+    </div>;
   return <section className="monitor-section">
     <div className="record-actions">
       {(["monitoring", "results"] as const).map((value) => <button type="button" className={view === value ? "button primary" : "button"} aria-pressed={view === value} key={value} disabled={busy || (value === "results" && !admin && !competition.publishedAt)} onClick={() => {
         if (value !== view) {
           setRows(null);
           setCounts(null);
-          setReview(null);
-          setSaved(false);
+          closeReview(false);
+          setSaved(null);
           setView(value);
         }
       }}>{value === "monitoring" ? t("Participation", "المشاركة") : t("Results", "النتائج")}</button>)}
@@ -149,10 +217,9 @@ export function CompetitionMonitor({ competition, grades, admin, language, t }: 
       </div>
     </>}
     {error ? <p className="notice error" role="alert">{errorText(error, t)}</p> : null}
-    {saved && <p className="notice success" role="status">{t("Attempt action recorded.", "تم تسجيل الإجراء على المحاولة.")}</p>}
     {counts && <dl className="participation-summary">{summary.map(([label, count]) => <div key={label}><dt>{label}</dt><dd>{count}</dd></div>)}</dl>}
     {rows === null ? !error && <p role="status">{t("Loading competition records…", "جارٍ تحميل سجلات المسابقة…")}</p> : <>
-      <label>{t("Grade", "الصف الدراسي")}<select value={gradeId} onChange={(event) => { setGradeId(event.target.value); setReview(null); }}>
+      <label>{t("Grade", "الصف الدراسي")}<select value={gradeId} disabled={busy} onChange={(event) => { setGradeId(event.target.value); closeReview(false); setSaved(null); }}>
         <option value="">{t("All visible grades", "كل الصفوف المتاحة")}</option>
         {grades.map((grade) => <option key={grade.id} value={grade.id}>{grade.name}</option>)}
       </select></label>
@@ -162,50 +229,27 @@ export function CompetitionMonitor({ competition, grades, admin, language, t }: 
           {(view === "results" || admin) && <th scope="col">{t("Score", "الدرجة")}</th>}{view === "results" && <th scope="col">{t("Rank", "الترتيب")}</th>}
           <th scope="col">{t("Attempt", "المحاولة")}</th>
         </tr></thead><tbody>
-          {visible.map((row) => <tr key={row.studentId}>
-            <td><bdi>{row.displayLabel}</bdi></td><td>{grades.find(({ id }) => id === row.gradeId)?.name ?? "—"}</td>
+          {visible.map((row) => {
+            const expanded = reviewStudent?.studentId === row.studentId;
+            return <Fragment key={row.studentId}><tr className={expanded ? "student-row-expanded" : undefined}>
+            <td><bdi>{row.displayLabel}</bdi>
+              {saved === row.studentId && <span className="student-row-saved note" role="status">{t("Attempt action recorded.", "تم تسجيل الإجراء على المحاولة.")}</span>}
+            </td><td>{grades.find(({ id }) => id === row.gradeId)?.name ?? "—"}</td>
             <td>{statusText(row.status, t)}{row.leaderboardExcluded && <div className="note">{exclusionLabel}</div>}</td>
             {(view === "results" || admin) && <td>{row.score === null || row.score === undefined ? "—" : <bdi>{row.score} / {row.maxScore}</bdi>}</td>}
             {view === "results" && <td>{row.rank ?? "—"}</td>}
-            <td>{row.attemptId && <button className="link-button" type="button" disabled={busy} onClick={() => inspect(row)}>{t("Review", "مراجعة")}</button>}</td>
-          </tr>)}
+            <td>{row.attemptId && <button className="link-button" type="button"
+              id={`${reviewId}-trigger-${row.studentId}`} aria-expanded={expanded}
+              aria-controls={expanded ? reviewId : undefined} disabled={busy} onClick={() => inspect(row)}>{t("Review", "مراجعة")}</button>}</td>
+            </tr>
+            {expanded && <tr className="attempt-review-row">
+              <td colSpan={4 + Number(view === "results" || admin) + Number(view === "results")}>{reviewPanel}</td>
+            </tr>}
+            </Fragment>;
+          })}
         </tbody></table>
       </div> : <p className="panel subtle">{t("There are no records for this selection.", "لا توجد سجلات لهذا الاختيار.")}</p>}
     </>}
-    {review && <div className="panel form-stack">
-      <h3><bdi>{review.student.displayLabel}</bdi></h3>
-      <p>{statusText(review.attempt.status, t)}</p>
-      {review.attempt.leaderboardExcluded && <p className="note">{exclusionLabel}</p>}
-      <dl className="review-dates">
-        <div><dt>{t("Started", "بدأت")}</dt><dd>{displayDate(review.attempt.startedAt, language)}</dd></div>
-        <div><dt>{t("Deadline", "وقت الانتهاء")}</dt><dd>{displayDate(review.attempt.expiresAt, language)}</dd></div>
-        <div><dt>{t("Finished", "اكتملت")}</dt><dd>{displayDate(review.attempt.finishedAt ?? review.attempt.submittedAt, language)}</dd></div>
-      </dl>
-      <h4>{t("Audit events", "سجل الأحداث")}</h4>
-      {events.length ? <ul className="audit-events">{events.map((event, index) => <li key={event.id ?? index}>
-        <bdi>{event.eventType}</bdi> · <bdi>{displayDate(event.createdAt, language)}</bdi>
-        {event.metadataJson?.reason && <p className="note" dir="auto">{event.metadataJson.reason}</p>}
-      </li>)}</ul> : <p className="note">{t("No audit events to display.", "لا توجد أحداث لعرضها.")}</p>}
-      {action && <form className="form-stack" onSubmit={save}>
-        {action === "exclude" && <p className="note">{t(
-          "This removes the score from every view of this competition’s leaderboard. The student keeps their score and their points in the across-competition leaderboard.",
-          "تُزال النتيجة من جميع لوحات ترتيب هذه المسابقة. يحتفظ الطالب بنتيجته وبنقاطه في لوحة الترتيب العامة.",
-        )}</p>}
-        {action === "restore" && <p className="note">{t("The score will appear again in this competition’s leaderboard.", "ستظهر النتيجة مرة أخرى في لوحة ترتيب هذه المسابقة.")}</p>}
-        <label>{t("Reason", "السبب")}<textarea name="reason" required maxLength={500} rows={3} dir="auto" disabled={busy}/></label>
-        <div className="record-actions">
-          <button className="button primary" disabled={busy}>{reviewActionText[action]}</button>
-          <button className="button" type="button" disabled={busy} onClick={() => setAction(null)}>{t("Cancel", "إلغاء")}</button>
-        </div>
-      </form>}
-      {!action && <div className="record-actions">
-        <button className="button" type="button" disabled={busy} onClick={() => setAction("flag")}>{t("Flag attempt", "وضع تنبيه على المحاولة")}</button>
-        {review.attempt.canReplace && <button className="button" type="button" disabled={busy} onClick={() => setAction("authorize-replacement")}>{t("Authorize replacement", "السماح بمحاولة بديلة")}</button>}
-        {canSetExclusion && (review.attempt.leaderboardExcluded
-          ? <button className="button" type="button" disabled={busy} onClick={() => setAction("restore")}>{reviewActionText.restore}</button>
-          : <button className="button" type="button" disabled={busy} onClick={() => setAction("exclude")}>{reviewActionText.exclude}</button>)}
-        <button className="button" type="button" disabled={busy} onClick={() => setReview(null)}>{t("Close review", "إغلاق المراجعة")}</button>
-      </div>}
-    </div>}
+
   </section>;
 }

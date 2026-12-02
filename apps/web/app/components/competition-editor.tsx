@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
-import { api, errorText, json, type Grade, type Translate } from "../api";
+import { api, errorText, gradeAvailable, json, type Grade, type Translate } from "../api";
 import { difficultyText, questionType, type CompetitionQuestion, type StaffCompetition } from "../competition";
 import { QuestionEditor } from "./question-editor";
 import { Icon } from "./ui-icon";
@@ -101,13 +101,13 @@ export function CompetitionEditor({ competition, grades, t, onSave, onCancel }: 
     </div>
     <fieldset className="form-stack" disabled={busy || locked}>
       <legend>{t("Eligible grades", "الصفوف المؤهلة")}</legend>
-      <div className="grade-choices">{grades.map((grade) => <label key={grade.id} className="field-check">
+      <div className="grade-choices">{grades.filter(grade => gradeAvailable(grade) || selected.includes(grade.id)).map((grade) => <label key={grade.id} className="field-check">
         <input type="checkbox" checked={selected.includes(grade.id)} onChange={(event) => {
           const checked = event.target.checked;
           setInvalid(false);
           setSelected((current) => checked ? [...current, grade.id] : current.filter(id => id !== grade.id));
         }}/>
-        <bdi>{grade.name}</bdi>
+        <bdi>{grade.name}</bdi>{!gradeAvailable(grade) && t(" (archived)", " (مؤرشف)")}
       </label>)}</div>
     </fieldset>
     </form>

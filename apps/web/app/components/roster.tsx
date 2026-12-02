@@ -1,7 +1,7 @@
 "use client";
 
 import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from "react";
-import { api, apiResponse, errorText, json, type Grade, type Translate } from "../api";
+import { api, apiResponse, errorText, gradeAvailable, json, type Grade, type Translate } from "../api";
 import { DeleteConfirmation } from "./delete-confirmation";
 import { Icon } from "./ui-icon";
 
@@ -166,6 +166,7 @@ export function Roster({ t }: { t: Translate }) {
 
   const pending = students.filter((student) => student.status === "PENDING_ACTIVATION");
   const allPendingSelected = pending.length > 0 && pending.every((student) => selection.includes(student.id));
+  const selectedGradeAvailable = grades.some(grade => grade.id === gradeId && gradeAvailable(grade));
   const feedbackCopy = {
     saved: t("Student saved.", "تم حفظ بيانات الطالب."),
     moved: t("Student moved to the selected grade.", "تم نقل الطالب إلى الصف المحدد."),
@@ -193,10 +194,10 @@ export function Roster({ t }: { t: Translate }) {
           setGradeId(event.target.value);
         }}>
           {grades.length === 0 && <option value="">{t("No grades available", "لا توجد صفوف متاحة")}</option>}
-          {grades.map((grade) => <option key={grade.id} value={grade.id}>{grade.name}</option>)}
+          {grades.map((grade) => <option key={grade.id} value={grade.id}>{grade.name}{gradeAvailable(grade) ? "" : t(" (archived)", " (مؤرشف)")}</option>)}
         </select><Icon name="down" size={16}/></div>
       </label>
-      {gradeId && <div className="record-actions">
+      {selectedGradeAvailable && <div className="record-actions">
         <button className="button" type="button" disabled={busy} onClick={() => { clearActions(); setImporting(true); }}>{t("Import roster", "استيراد قائمة")}</button>
         <button className="button primary" type="button" disabled={busy} onClick={() => { clearActions(); setEditing("new"); }}><Icon name="plus" size={18}/>{t("Add student", "إضافة طالب")}</button>
       </div>}
@@ -226,7 +227,7 @@ export function Roster({ t }: { t: Translate }) {
       : <>
         <div className="handout-bar">
           <p className="subtle" aria-live="polite">{t(`${selection.length} selected`, `${selection.length} محدد`)}</p>
-          <button type="button" className="button" disabled={selection.length === 0 || busy} onClick={() => { clearActions(); setConfirm("handout"); }}>
+          <button type="button" className="button" disabled={!selectedGradeAvailable || selection.length === 0 || busy} onClick={() => { clearActions(); setConfirm("handout"); }}>
             <Icon name="download" size={17}/>{t("Activation handout", "كشف التفعيل")}
           </button>
         </div>
@@ -298,7 +299,7 @@ function StudentForm({ id, student, grades, gradeId, t, busy, error, onSave, onC
       <label>{t("Full name", "الاسم الكامل")}<input ref={fullName} name="fullName" dir="auto" required maxLength={150} defaultValue={student?.fullName ?? ""} disabled={busy}/></label>
       <label>{t("Display name", "الاسم المعروض")}<input name="displayLabel" dir="auto" required maxLength={150} defaultValue={student?.displayLabel ?? ""} disabled={busy}/></label>
       <p className="note">{t("Students use the display name to sign in. Give students who share a name distinct labels.", "يستخدم الطلاب الاسم المعروض للدخول. ميّز بين الطلاب الذين يحملون الاسم نفسه.")}</p>
-      <label>{t("Grade", "الصف الدراسي")}<div className="select-wrap"><select name="gradeId" defaultValue={student?.gradeId ?? gradeId} disabled={busy}>{grades.map((grade) => <option key={grade.id} value={grade.id}>{grade.name}</option>)}</select><Icon name="down" size={16}/></div></label>
+      <label>{t("Grade", "الصف الدراسي")}<div className="select-wrap"><select name="gradeId" defaultValue={student?.gradeId ?? gradeId} disabled={busy}>{grades.filter(grade => gradeAvailable(grade) || grade.id === student?.gradeId).map((grade) => <option key={grade.id} value={grade.id}>{grade.name}</option>)}</select><Icon name="down" size={16}/></div></label>
       {student && <label>{t("Account status", "حالة الحساب")}<div className="select-wrap"><select name="status" defaultValue={student.status} disabled={busy}>{statuses.map((status) => <option key={status} value={status}>{statusLabel(status, t)}</option>)}</select><Icon name="down" size={16}/></div></label>}
       <div className="record-actions">
         <button className="button primary" disabled={busy}>{busy ? t("Saving…", "جارٍ الحفظ…") : t("Save student", "حفظ الطالب")}</button>

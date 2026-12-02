@@ -134,11 +134,15 @@ export function SignIn({ staff, groupId, theme, t, onSignIn }: {
               setNames([]);
               setError(null);
               setNameLookup(value ? "loading" : "ready");
-            }} required disabled={lookup !== "ready" || busy}>
-              <option value="">{lookup === "loading" ? t("Loading grades…", "جارٍ تحميل الصفوف…") : t("Choose your grade", "اختر صفك الدراسي")}</option>
+            }} required disabled={lookup !== "ready" || grades.length === 0 || busy}>
+              <option value="">{lookup === "loading" ? t("Loading grades…", "جارٍ تحميل الصفوف…") : grades.length === 0
+                ? t("No grades available", "لا توجد صفوف متاحة") : t("Choose your grade", "اختر صفك الدراسي")}</option>
               {grades.map((grade) => <option key={grade.id} value={grade.id}>{grade.name}</option>)}
             </select><Icon name="down" size={17}/></div>
           </label>
+          {lookup === "ready" && grades.length === 0 && <p className="note" role="status">
+            {t("Student sign-in is unavailable here. Check with your servant.", "دخول الطلاب غير متاح هنا. تواصل مع خادمك.")}
+          </p>}
           <label>{t("Your name", "اسمك")}
             <div className="select-wrap"><select value={studentId} onChange={(event) => { setStudentId(event.target.value); setError(null); }} required disabled={!gradeId || nameLookup !== "ready" || busy}>
               <option value="">{nameLookup === "loading" ? t("Loading names…", "جارٍ تحميل الأسماء…") : t("Choose your name", "اختر اسمك")}</option>

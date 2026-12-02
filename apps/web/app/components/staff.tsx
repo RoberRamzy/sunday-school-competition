@@ -8,6 +8,7 @@ import { Roster } from "./roster";
 import { Administration } from "./administration";
 import { StaffCompetitions } from "./staff-competitions";
 import { AdminOverallLeaderboard } from "./leaderboard";
+import { RecordLifecycle } from "./record-lifecycle";
 
 type Section = "roster" | "appearance" | "administration" | "competitions" | "standings" | "groups";
 
@@ -28,6 +29,7 @@ export function Staff({ principal, groupId, theme, setTheme, language }: {
     return () => controller.abort();
   }, [admin]);
   const t: Translate = (en, ar) => language === "ar" ? ar : en;
+  const currentGroup = groups.find(group => group.id === groupId);
   return <main id="main-content" className="workspace">
     <aside className="workspace-sidebar">
       <div className="workspace-identity">
@@ -39,7 +41,7 @@ export function Staff({ principal, groupId, theme, setTheme, language }: {
         {t("Current group", "المجموعة الحالية")}
         <select value={groupId} onChange={event => window.location.assign(event.target.value === DEFAULT_GROUP_ID ? "/staff" : `/staff?group=${event.target.value}`)}>
           {!groups.some(group => group.id === groupId) && <option value={groupId}>{t("Group unavailable", "المجموعة غير متاحة")}</option>}
-          {groups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
+          {groups.map(group => <option key={group.id} value={group.id}>{group.name}{group.archivedAt ? t(" (archived)", " (مؤرشفة)") : ""}</option>)}
         </select>
       </label>}
       <nav aria-label={t("Staff workspace", "لوحة الخدام")}>
@@ -52,20 +54,25 @@ export function Staff({ principal, groupId, theme, setTheme, language }: {
       </nav>
     </aside>
     <div className="workspace-main">
-      {section === "competitions" ? <StaffCompetitions admin={admin} language={language} t={t} />
+      {section === "competitions" ? <StaffCompetitions admin={admin} language={language} t={t} groupArchived={!!currentGroup?.archivedAt} />
         : section === "standings" ? <AdminOverallLeaderboard t={t} groupId={groupId}/>
-        : admin && section === "groups" ? <GroupSetup groupId={groupId} t={t} loadError={groupsError}/>
+        : admin && section === "groups" ? <GroupSetup groupId={groupId} group={currentGroup} t={t} loadError={groupsError}
+          onUpdate={updated => setGroups(groups => groups.map(group => group.id === updated.id ? updated : group)
+            .sort((a, b) => a.name.localeCompare(b.name)))}/>
         : admin && section === "appearance" ? <Appearance theme={theme} setTheme={setTheme} t={t} />
-        : admin && section === "administration" ? <Administration t={t} language={language} currentStaffId={principal.id} />
+        : admin && section === "administration" ? <Administration t={t} language={language} currentStaffId={principal.id} groupArchived={!!currentGroup?.archivedAt} />
         : <Roster t={t} />}
     </div>
   </main>;
 }
 
-function GroupSetup({ groupId, t, loadError }: { groupId: string; t: Translate; loadError: unknown }) {
+function GroupSetup({ groupId, group, t, loadError, onUpdate }: {
+  groupId: string; group?: CompetitionGroup; t: Translate; loadError: unknown; onUpdate: (group: CompetitionGroup) => void;
+}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [copied, setCopied] = useState(false);
+  const [saved, setSaved] = useState(false);
   const home = groupHome(groupId);
 
   async function create(event: FormEvent<HTMLFormElement>) {
@@ -82,9 +89,44 @@ function GroupSetup({ groupId, t, loadError }: { groupId: string; t: Translate; 
     }
   }
 
+  async function rename(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const name = String(new FormData(event.currentTarget).get("name")).trim();
+    setBusy(true);
+    setError(null);
+    setSaved(false);
+    try {
+      onUpdate(await api<CompetitionGroup>(`/admin/groups/${groupId}`, json("PATCH", { name })));
+      setSaved(true);
+    } catch (error) {
+      setError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return <section className="form-stack" aria-labelledby="competition-groups-heading">
     <h1 id="competition-groups-heading">{t("Competition groups", "مجموعات المسابقة")}</h1>
-    <div className="panel form-stack">
+    {group && <div className="panel form-stack">
+      <form className="form-stack" onSubmit={rename}>
+        <h2>{t("Manage current group", "إدارة المجموعة الحالية")}</h2>
+        <label>{t("Current group name", "اسم المجموعة الحالية")}<input key={group.name} name="name" dir="auto" required maxLength={150} defaultValue={group.name} disabled={busy}/></label>
+        <div><button className="button primary" disabled={busy}>{t("Save group name", "حفظ اسم المجموعة")}</button></div>
+      </form>
+      <RecordLifecycle record={group} path={`/admin/groups/${group.id}`} kind="group" canDelete={group.id !== DEFAULT_GROUP_ID}
+        disabled={busy} t={t} onChange={action => {
+          if (action === "delete") {
+            window.location.assign("/staff");
+            return;
+          }
+          onUpdate({ ...group, archivedAt: action === "archive" ? new Date().toISOString() : null });
+          setCopied(false);
+          setSaved(true);
+        }}/>
+      {saved && <p className="notice success" role="status">{t("Changes saved.", "تم حفظ التغييرات.")}</p>}
+    </div>}
+    {group?.archivedAt && <p className="note">{t("Student entry is closed for this group.", "دخول الطلاب مغلق لهذه المجموعة.")}</p>}
+    {group && !group.archivedAt && <div className="panel form-stack">
       <h2>{t("Student sign-in link", "رابط دخول الطلاب")}</h2>
       <p>{t("Share this link with students in the current group. Set up its grades and staff under Staff and grades.", "شارك الرابط مع طلاب المجموعة الحالية. أضف صفوفها وخدامها من قسم الخدام والصفوف.")}</p>
       <div className="record-actions">
@@ -97,7 +139,7 @@ function GroupSetup({ groupId, t, loadError }: { groupId: string; t: Translate; 
         }}>{t("Copy student link", "نسخ رابط الطلاب")}</button>
         {copied && <span role="status">{t("Link copied.", "تم نسخ الرابط.")}</span>}
       </div>
-    </div>
+    </div>}
     <form className="panel form-stack" onSubmit={create}>
       <h2>{t("Create a group", "إنشاء مجموعة")}</h2>
       <label>{t("Group name", "اسم المجموعة")}<input name="name" dir="auto" required maxLength={150} disabled={busy}/></label>

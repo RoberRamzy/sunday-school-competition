@@ -6,6 +6,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { z } from 'zod';
 import { Actor, audit, DEFAULT_GROUP_ID, groupOf, lockStaff, Public, Roles } from '../auth/principal';
 import type { StaffPrincipal } from '../auth/principal';
+import { lockGroup } from '../auth/group-lifecycle';
 import { Database } from '../database/database.module';
 import { body, bodyDocs, param } from '../system/input';
 import { AttemptService, lockCompetition } from './attempt.service';
@@ -278,6 +279,7 @@ export class LeaderboardService {
     return this.db.$transaction(async tx => {
       await lockStaff(tx, actor);
       const groupId = groupOf(actor);
+      await lockGroup(tx, groupId);
       await tx.overallLeaderboard.upsert({
         where: { groupId }, create: { groupId, published }, update: { published },
       });

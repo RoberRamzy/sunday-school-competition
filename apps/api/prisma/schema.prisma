@@ -31,6 +31,7 @@ enum Theme {
 model CompetitionGroup {
   id           String              @id @default(uuid()) @db.Uuid
   name         String              @unique
+  archivedAt   DateTime?           @db.Timestamptz(3)
   grades       Grade[]
   staff        AdminUser[]
   competitions Competition[]
@@ -42,6 +43,7 @@ model Grade {
   group        CompetitionGroup   @relation(fields: [groupId], references: [id])
   id           String             @id @default(uuid()) @db.Uuid
   name         String
+  archivedAt   DateTime?           @db.Timestamptz(3)
   students     Student[]
   servants     ServantGrade[]
   questions    Question[]

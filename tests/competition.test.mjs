@@ -2,6 +2,63 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {adminSession, api, baseURL, browser, context, studentFixture, success} from './support.mjs';
 
+test('staff manage a group and its grade without changing their links', async () => {
+  const engine = await browser();
+  const admin = await adminSession(engine);
+  try {
+    const page = await admin.newPage();
+    await page.goto('/staff');
+    await page.getByRole('button', {name:'Competition groups',exact:true}).click();
+    const suffix = crypto.randomUUID();
+    await page.getByLabel('Group name', {exact:true}).fill('QA group ' + suffix);
+    await page.getByRole('button', {name:'Create group',exact:true}).click();
+    await page.waitForURL(url => url.searchParams.has('group'));
+    const groupUrl = page.url();
+    await page.getByRole('button', {name:'Competition groups',exact:true}).click();
+    const originalLink = await page.getByRole('link', {name:'Open student link'}).getAttribute('href');
+    await page.getByLabel('Current group name').fill('QA renamed ' + suffix);
+    await page.getByRole('button', {name:'Save group name'}).click();
+    await page.getByRole('status').getByText('Changes saved.').waitFor();
+    assert.equal(await page.getByRole('link', {name:'Open student link'}).getAttribute('href'), originalLink);
+    assert.equal(page.url(), groupUrl);
+
+    await page.getByRole('button', {name:'Staff and grades',exact:true}).click();
+    const gradeName = page.getByLabel('Grade name', {exact:true});
+    const gradeSelect = page.getByLabel('Grade to manage');
+    await gradeName.fill('QA grade');
+    await page.getByRole('button', {name:'Save grade'}).click();
+    await gradeSelect.getByRole('option', {name:'QA grade',exact:true}).waitFor({state:'attached'});
+    await gradeSelect.selectOption({label:'QA grade'});
+    const gradeId = await gradeSelect.inputValue();
+    await gradeName.fill('QA renamed grade');
+    await page.getByRole('button', {name:'Save grade'}).click();
+    await gradeSelect.getByRole('option', {name:'QA renamed grade',exact:true}).waitFor({state:'attached'});
+    await gradeSelect.selectOption(gradeId);
+    await page.getByRole('button', {name:'Archive grade',exact:true}).click();
+    await page.getByRole('button', {name:'Confirm archive'}).click();
+    await page.getByRole('button', {name:'Restore grade',exact:true}).waitFor();
+    await page.getByRole('button', {name:'Restore grade',exact:true}).click();
+    await page.getByRole('button', {name:'Archive grade',exact:true}).waitFor();
+    await page.getByRole('button', {name:'Delete grade',exact:true}).click();
+    await page.getByLabel('Type DELETE to confirm').fill('DELETE');
+    await page.getByRole('button', {name:'Delete permanently',exact:true}).click();
+    await gradeSelect.getByRole('option', {name:'QA renamed grade',exact:true}).waitFor({state:'detached'});
+
+    await page.getByRole('button', {name:'Competition groups',exact:true}).click();
+    await page.getByRole('button', {name:'Archive group',exact:true}).click();
+    await page.getByRole('button', {name:'Confirm archive'}).click();
+    await page.getByText('Student entry is closed for this group.').waitFor();
+    await page.getByRole('button', {name:'Restore group',exact:true}).click();
+    await page.getByRole('link', {name:'Open student link'}).waitFor();
+    await page.getByRole('button', {name:'Delete group',exact:true}).click();
+    await page.getByLabel('Type DELETE to confirm').fill('DELETE');
+    await page.getByRole('button', {name:'Delete permanently',exact:true}).click();
+    await page.waitForURL(url => url.pathname === '/staff' && !url.searchParams.has('group'));
+  } finally {
+    await engine.close();
+  }
+});
+
 test('staff reopen a competition and remove or restore a score while students keep their private results', async () => {
   const engine = await browser();
   const admin = await adminSession(engine);
@@ -19,6 +76,17 @@ test('staff reopen a competition and remove or restore a score while students ke
       participants.push({grade, student, session, page});
     }
     const [returning, late] = participants;
+    for (const [participant, name] of [[returning, 'A Returning QA'], [late, 'Z Late QA']]) {
+      await success(await api(admin, '/admin/students/' + participant.student.id, 'PATCH', {fullName:name, displayLabel:name}));
+      participant.student.displayLabel = name;
+    }
+    const filler = Array.from({length:12}, (_, index) => ({
+      fullName: 'Middle QA ' + index + ' ' + crypto.randomUUID(),
+    })).map(student => ({...student, displayLabel:student.fullName}));
+    await success(await api(admin, '/admin/students/import', 'POST', {gradeId:returning.grade.id, students:filler, dryRun:false}));
+    const roster = await (await success(await api(admin, '/admin/students?gradeId=' + returning.grade.id))).json();
+    const fillerNames = new Set(filler.map(row => row.displayLabel));
+    studentIds.push(...roster.filter(row => fillerNames.has(row.displayLabel)).map(row => row.id));
     const title = 'Reopen QA ' + crypto.randomUUID();
     const items = ['Blue', 'Red'].map(text => ({id:crypto.randomUUID(), text}));
     const question = {id:crypto.randomUUID(), type:'MCQ', difficulty:'EASY', text:'Select blue.', points:2,
@@ -61,6 +129,19 @@ test('staff reopen a competition and remove or restore a score while students ke
     await late.page.goto(studentPath);
     await late.page.getByRole('button', {name:'تأكيد وبدء'}).click();
     await late.page.getByRole('heading', {name:question.text, exact:true}).waitFor();
+    await staff.getByRole('button', {name:'Refresh', exact:true}).click();
+    const firstRow = staff.getByRole('row').filter({has:staff.getByText(returning.student.displayLabel, {exact:true})});
+    const lastRow = staff.getByRole('row').filter({has:staff.getByText(late.student.displayLabel, {exact:true})});
+    const firstReview = firstRow.getByRole('button', {name:'Review',exact:true});
+    await firstReview.focus();
+    await firstReview.press('Enter');
+    const openedFirst = firstRow.locator('xpath=following-sibling::tr[1]');
+    await openedFirst.getByRole('heading', {name:returning.student.displayLabel, exact:true}).waitFor();
+    await openedFirst.getByRole('button', {name:'Close review',exact:true}).click();
+    assert.equal(await firstReview.evaluate(element => document.activeElement === element), true);
+    await lastRow.getByRole('button', {name:'Review',exact:true}).click();
+    await lastRow.locator('xpath=following-sibling::tr[1]').getByRole('heading', {name:late.student.displayLabel,exact:true}).waitFor();
+    assert.equal(await staff.locator('.attempt-review-row').count(), 1);
     await returning.page.goto(studentPath);
     await returning.page.getByText(/Score 2 \/ 2/).waitFor();
     assert.equal(await returning.page.getByRole('button', {name:'Confirm and start'}).count(), 0);
@@ -73,7 +154,9 @@ test('staff reopen a competition and remove or restore a score while students ke
     await rowName.waitFor();
 
     await admin.addCookies([{url:new URL(staff.url()).origin, name:'sunday-school-language', value:'ar'}]);
+    await staff.setViewportSize({width:390,height:844});
     await openStaff('المسابقات', 'عرض المسابقة');
+    await staff.getByRole('button', {name:'النتائج', exact:true}).click();
     const review = staff.getByRole('row').filter({hasText:returning.student.displayLabel}).getByRole('button', {name:'مراجعة'});
     await review.click();
     await staff.getByRole('button', {name:'السماح بمحاولة بديلة'}).waitFor();
@@ -309,7 +392,7 @@ test('group workspace, Arabic entry, and signed-out live standings follow the sa
     await staffPage.goto('/staff');
     await staffPage.getByRole('button', { name: 'Competition groups', exact: true }).click();
     const groupName = 'QA group ' + crypto.randomUUID();
-    await staffPage.getByLabel('Group name').fill(groupName);
+    await staffPage.getByLabel('Group name', { exact: true }).fill(groupName);
     await staffPage.getByRole('button', { name: 'Create group', exact: true }).click();
     await staffPage.waitForURL(url => url.pathname === '/staff' && url.searchParams.has('group'));
     const group = { id: new URL(staffPage.url()).searchParams.get('group') };

@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { Prisma } from '@prisma/client';
 import type { z } from 'zod';
 import { audit, gradeScope, groupOf, lockStaff, StaffPrincipal } from '../auth/principal';
+import { lockActiveGroup, lockGroup, requireActiveGrades } from '../auth/group-lifecycle';
 import { Database, isDatabaseError } from '../database/database.module';
 import { AttemptService, lockCompetition } from './attempt.service';
 import {
@@ -82,6 +83,7 @@ export class CompetitionService {
     try {
       return await this.db.$transaction(async (tx) => {
         await lockStaff(tx, actor);
+        const group = await lockGroup(tx, groupOf(actor));
         const { answerKeys, ...changes } = input;
         let data = changes as CompetitionInput;
         let current: Awaited<ReturnType<typeof lockCompetition>> | undefined;
@@ -110,6 +112,8 @@ export class CompetitionService {
         if (await tx.grade.count({ where: { id: { in: requestedGrades }, groupId: groupOf(actor) } }) !== new Set(requestedGrades).size) {
           throw new BadRequestException('Choose grades from this competition group');
         }
+        if (group.archivedAt) throw new ConflictException('Restore the competition group first');
+        await requireActiveGrades(tx, group.id, requestedGrades);
         if (data.gradeIds || data.questions) {
           return this.saveShared(tx, actor, data, current);
         }
@@ -260,6 +264,7 @@ export class CompetitionService {
   async activate(actor: StaffPrincipal, id: string) {
     return this.db.$transaction(async (tx) => {
       await lockStaff(tx, actor);
+      await lockActiveGroup(tx, groupOf(actor));
       const competition = await lockCompetition(tx, id, true);
       await requireCompetitionManagement(tx, actor, id);
       const now = await databaseTime(tx);
@@ -268,6 +273,7 @@ export class CompetitionService {
       }
       const row = await tx.competition.findUniqueOrThrow({ where: { id }, include: { grades: gradeSelections } });
       const grades = competitionInfo(row, now).grades as NonNullable<CompetitionInput['grades']>;
+      await requireActiveGrades(tx, row.groupId, grades.map(grade => grade.gradeId));
       const ids = [...new Set(grades.flatMap((grade) => grade.questionIds))];
       if (ids.length) {
         await tx.$queryRaw`
@@ -343,6 +349,7 @@ export class CompetitionService {
   async reopen(actor: StaffPrincipal, id: string, input: z.infer<typeof reopenInput>) {
     return this.db.$transaction(async tx => {
       await lockStaff(tx, actor);
+      await lockActiveGroup(tx, groupOf(actor));
       const competition = await lockCompetition(tx, id, true);
       await requireCompetitionManagement(tx, actor, id);
       const now = await databaseTime(tx);
@@ -354,6 +361,8 @@ export class CompetitionService {
         return competitionInfo(row, now);
       }
       if (status !== 'CLOSED') throw new ConflictException('Only closed competitions can be reopened');
+      const grades = await tx.competitionGrade.findMany({ where: { competitionId: id }, select: { gradeId: true } });
+      await requireActiveGrades(tx, competition.groupId, grades.map(grade => grade.gradeId));
 
       await this.attempts.reconcileScope(tx, { competitionId: id }, now);
       const row = await tx.competition.update({

@@ -5,6 +5,7 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { after, before, test } from 'node:test';
 import type { INestApplication } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
+import { Workbook } from 'exceljs';
 import { createApp } from '../src/bootstrap';
 import { hashPassword } from '../src/auth/credentials';
 import { shuffle } from '../src/competition/attempt.service';
@@ -919,4 +920,124 @@ test('isolated group staff can publish live boards, replace attempts, and safely
   assert.equal((await ok<{ status: string }>(request(path + '/reopen', groupServant, reopen))).status, 'ACTIVE');
   await ok(request('/admin/leaderboards/all', groupServant, { published: false }, 'PUT'));
   assert.equal((await request(groupOverall)).status, 404);
+});
+
+test('grade and group lifecycle protects entry and preserves published standings', { skip: !databaseUrl }, async () => {
+  const { id: groupId } = await ok<{ id: string }>(request('/admin/groups', admin, { name: 'Lifecycle tests' }));
+  const scoped = (path: string, body?: unknown, method?: string, cookie = admin) => request(path, cookie, body, method, groupId);
+  const groupPath = '/admin/groups/' + groupId;
+  const grade = await ok<{ id: string }>(scoped('/admin/grades', { name: 'Archive QA' }));
+  const gradePath = '/admin/grades/' + grade.id;
+  const publicGradePath = '/auth/grades?groupId=' + groupId;
+  const confirmation = { confirmation: 'DELETE' };
+  assert.equal((await request(groupPath, servant, { name: 'Forbidden' }, 'PATCH')).status, 403);
+  assert.equal((await request(gradePath + '/archive', admin, {})).status, 404);
+  assert.equal((await request('/admin/groups/00000000-0000-4000-8000-000000000001', admin, confirmation, 'DELETE')).status, 409);
+  assert.equal((await ok<{ id: string }>(request(groupPath, admin, { name: 'Renamed lifecycle' }, 'PATCH'))).id, groupId);
+  assert.equal((await ok<{ id: string }>(scoped(gradePath, { name: 'Renamed grade' }, 'PATCH'))).id, grade.id);
+  const blockedGroup = await request(groupPath, admin, confirmation, 'DELETE');
+  assert.equal(blockedGroup.status, 409);
+  assert.deepEqual((await blockedGroup.json()).blockers, ['grades']);
+
+  const emptyGroup = await ok<{ id: string }>(request('/admin/groups', admin, { name: 'Empty lifecycle' }));
+  const spare = await ok<{ id: string }>(scoped('/admin/grades', { name: 'Spare grade' }));
+  assert.equal((await scoped('/admin/grades/' + spare.id, {}, 'DELETE')).status, 400);
+  assert.equal((await scoped('/admin/grades/' + spare.id, confirmation, 'DELETE')).status, 204);
+  assert.equal((await request('/admin/groups/' + emptyGroup.id, admin, confirmation, 'DELETE')).status, 204);
+
+  const pinHash = await hashPassword(pin);
+  const student = await db.student.create({ data: {
+    gradeId: grade.id, displayLabel: 'History QA', fullName: 'History QA', status: 'ACTIVE', pinHash, activationCodeUsedAt: new Date(),
+  } });
+  const pending = await db.student.create({ data: {
+    gradeId: grade.id, displayLabel: 'Pending QA', fullName: 'Pending QA',
+  } });
+  const login = { groupId, gradeId: grade.id, studentId: student.id, pin };
+  const cookie = authCookie(await request('/auth/login', undefined, login));
+  const handout = await scoped(gradePath + '/activation-handout', { studentIds: [pending.id] });
+  assert.equal(handout.status, 200);
+  const book = new Workbook();
+  await book.xlsx.load(await handout.arrayBuffer());
+  const activationCode = String(book.worksheets[0].getRow(2).getCell(2).value);
+  const items = ['A', 'B'].map(text => ({ id: randomUUID(), text }));
+  const draft = (scheduled = false) => ({
+    title: 'Lifecycle competition', instructions: '', opensAt: minute(scheduled ? 3 : -1), closesAt: minute(9),
+    durationMinutes: 5, gradeIds: [grade.id], questions: [{
+      id: randomUUID(), text: 'Pick A', type: 'MCQ', difficulty: 'EASY', points: 3,
+      items, correctOrder: [items[0].id], sortingMode: 'PARTIAL',
+    }],
+  });
+  const scheduled = await ok<{ id: string }>(scoped('/admin/competitions', draft(true)));
+  assert.equal((await scoped('/admin/competitions/' + scheduled.id + '/activate', {})).status, 200);
+  assert.equal((await scoped(gradePath + '/archive', {})).status, 409);
+  assert.equal((await request(groupPath + '/archive', admin, {})).status, 409);
+  await ok(scoped('/admin/competitions/' + scheduled.id + '/close', {}));
+
+  const { id } = await ok<{ id: string }>(scoped('/admin/competitions', draft()));
+  const path = '/admin/competitions/' + id;
+  const waiting = await ok<{ id: string }>(scoped('/admin/competitions', draft()));
+  await ok(scoped(path + '/activate', {}));
+  assert.equal((await scoped(gradePath + '/archive', {})).status, 409);
+  const startPath = '/competitions/' + id + '/start';
+  const attempt = await ok<ResponseState>(request(startPath, cookie, {}));
+  await ok(advance(attempt.id, attempt.question!.id, cookie, [items[0].id]));
+  await ok(request('/attempts/' + attempt.id + '/submit', cookie, {}));
+  await ok(scoped(path + '/close', {}));
+  await ok(scoped(path + '/publish', {}));
+  const preview = await ok<Leaderboard>(scoped(path + '/leaderboard', { scopes: ['overall', grade.id], tiePolicy: 'SCORE_THEN_TIME' }, 'PUT'));
+  await ok(scoped(path + '/leaderboard/publish', { revision: preview.revision }));
+  await ok(scoped('/admin/leaderboards/all', { published: true }, 'PUT'));
+  const boardPath = '/leaderboards/' + id;
+  const overallPath = '/leaderboards/all/' + groupId;
+  const [beforeBoard, beforeOverall] = await Promise.all([ok(request(boardPath)), ok(request(overallPath))]);
+  const beforeAttempt = await db.attempt.findUniqueOrThrow({ where: { id: attempt.id } });
+  const blockedGrade = await scoped(gradePath, confirmation, 'DELETE');
+  assert.equal(blockedGrade.status, 409);
+  assert.deepEqual(new Set((await blockedGrade.json()).blockers), new Set(['students', 'competitions', 'attempts']));
+
+  assert.equal((await scoped(gradePath + '/archive', {})).status, 204);
+  assert.deepEqual(await ok(request(publicGradePath)), []);
+  assert.deepEqual(await ok(request('/auth/grades/' + grade.id + '/students?groupId=' + groupId)), []);
+  assert.equal((await request('/auth/login', undefined, login)).status, 401);
+  assert.equal((await request('/auth/activate', undefined, { ...login, studentId: pending.id, activationCode })).status, 401);
+  assert.equal((await request(startPath, cookie, {})).status, 409);
+  assert.equal((await scoped('/admin/students/import', {
+    gradeId: grade.id, students: [{ fullName: 'Import QA', displayLabel: 'Import QA' }], dryRun: true,
+  })).status, 409);
+  assert.equal((await scoped('/admin/servants', { fullName: 'Archive staff', username: 'archive-qa', gradeIds: [grade.id] })).status, 409);
+  assert.equal((await scoped('/admin/competitions', draft())).status, 409);
+  assert.equal((await scoped('/admin/competitions/' + waiting.id + '/activate', {})).status, 409);
+  assert.equal((await scoped(path + '/reopen', { closesAt: minute(12), reason: 'Testing archive' })).status, 409);
+
+  assert.equal((await request(groupPath + '/archive', admin, {})).status, 204);
+  const grades = await ok<{ id: string; archivedAt: string; groupArchived: boolean }[]>(scoped('/admin/grades'));
+  assert.ok(grades.find(row => row.id === grade.id)?.archivedAt);
+  assert.equal(grades[0].groupArchived, true);
+  assert.equal((await scoped(path + '/results')).status, 200);
+  assert.deepEqual(await ok(request(boardPath)), beforeBoard);
+  assert.deepEqual(await ok(request(overallPath)), beforeOverall);
+  assert.deepEqual(await db.attempt.findUniqueOrThrow({ where: { id: attempt.id } }), beforeAttempt);
+  assert.equal((await scoped('/admin/grades', { name: 'Blocked new grade' })).status, 409);
+
+  assert.equal((await request(groupPath + '/restore', admin, {})).status, 204);
+  assert.deepEqual(await ok(request(publicGradePath)), []);
+  assert.equal((await scoped(gradePath + '/restore', {})).status, 204);
+  assert.deepEqual(await ok(request(publicGradePath)), [{ id: grade.id, name: 'Renamed grade' }]);
+  assert.equal((await request('/auth/login', undefined, login)).status, 200);
+  assert.equal((await scoped(path + '/reopen', { closesAt: minute(12), reason: 'Group and grade restored' })).status, 200);
+
+  const raceGrade = await ok<{ id: string }>(scoped('/admin/grades', { name: 'Archive race grade' }));
+  const raceCompetition = await ok<{ id: string }>(scoped('/admin/competitions', { ...draft(), gradeIds: [raceGrade.id] }));
+  const username = 'lifecycle-race-admin';
+  await db.adminUser.create({ data: { username, fullName: 'Lifecycle co-admin', role: 'SUPER_ADMIN', passwordHash: await hashPassword(password) } });
+  const coAdmin = authCookie(await request('/auth/staff-login', undefined, { username, password }));
+  const [archiveResult, activateResult] = await Promise.all([
+    scoped('/admin/grades/' + raceGrade.id + '/archive', {}),
+    scoped('/admin/competitions/' + raceCompetition.id + '/activate', {}, 'POST', coAdmin),
+  ]);
+  assert.ok(
+    (archiveResult.status === 204 && activateResult.status === 409) ||
+    (archiveResult.status === 409 && activateResult.status === 200),
+    `Unexpected concurrent archive and activation: ${archiveResult.status}, ${activateResult.status}`,
+  );
 });

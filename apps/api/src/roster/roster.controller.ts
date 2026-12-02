@@ -1,4 +1,4 @@
-import { Controller, Get, HttpCode, Patch, Post, StreamableFile } from '@nestjs/common';
+import { Controller, Delete, Get, HttpCode, Patch, Post, StreamableFile } from '@nestjs/common';
 import { ApiCookieAuth, ApiProduces, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import { Actor, Roles } from '../auth/principal';
@@ -10,6 +10,7 @@ import {
 import { RosterService } from './roster.service';
 
 const groupInput = z.strictObject({ name });
+const confirmation = z.strictObject({ confirmation: z.literal('DELETE') });
 
 @ApiCookieAuth('sid')
 @ApiTags('Roster and staff')
@@ -28,7 +29,38 @@ export class RosterController {
   @Post('groups')
   @bodyDocs(groupInput)
   createGroup(@Actor() actor: StaffPrincipal, @body(groupInput) input: z.infer<typeof groupInput>) {
-    return this.roster.createGroup(actor, input.name);
+    return this.roster.saveGroup(actor, input.name);
+  }
+
+  @Roles('SUPER_ADMIN')
+  @Patch('groups/:id')
+  @bodyDocs(groupInput)
+  updateGroup(@Actor() actor: StaffPrincipal, @param('id') id: string, @body(groupInput) input: z.infer<typeof groupInput>) {
+    return this.roster.saveGroup(actor, input.name, id);
+  }
+
+  @Roles('SUPER_ADMIN')
+  @Post('groups/:id/archive')
+  @HttpCode(204)
+  @bodyDocs(empty)
+  archiveGroup(@Actor() actor: StaffPrincipal, @param('id') id: string, @body(empty) _: unknown) {
+    return this.roster.changeLifecycle(actor, 'group', id, 'archive');
+  }
+
+  @Roles('SUPER_ADMIN')
+  @Post('groups/:id/restore')
+  @HttpCode(204)
+  @bodyDocs(empty)
+  restoreGroup(@Actor() actor: StaffPrincipal, @param('id') id: string, @body(empty) _: unknown) {
+    return this.roster.changeLifecycle(actor, 'group', id, 'restore');
+  }
+
+  @Roles('SUPER_ADMIN')
+  @Delete('groups/:id')
+  @HttpCode(204)
+  @bodyDocs(confirmation)
+  deleteGroup(@Actor() actor: StaffPrincipal, @param('id') id: string, @body(confirmation) _: unknown) {
+    return this.roster.changeLifecycle(actor, 'group', id, 'delete');
   }
 
   @Get('grades')
@@ -48,6 +80,30 @@ export class RosterController {
   @bodyDocs(gradeInput)
   updateGrade(@Actor() actor: StaffPrincipal, @param('id') id: string, @body(gradeInput) input: z.infer<typeof gradeInput>) {
     return this.roster.saveGrade(actor, input.name, id);
+  }
+
+  @Roles('SUPER_ADMIN')
+  @Post('grades/:id/archive')
+  @HttpCode(204)
+  @bodyDocs(empty)
+  archiveGrade(@Actor() actor: StaffPrincipal, @param('id') id: string, @body(empty) _: unknown) {
+    return this.roster.changeLifecycle(actor, 'grade', id, 'archive');
+  }
+
+  @Roles('SUPER_ADMIN')
+  @Post('grades/:id/restore')
+  @HttpCode(204)
+  @bodyDocs(empty)
+  restoreGrade(@Actor() actor: StaffPrincipal, @param('id') id: string, @body(empty) _: unknown) {
+    return this.roster.changeLifecycle(actor, 'grade', id, 'restore');
+  }
+
+  @Roles('SUPER_ADMIN')
+  @Delete('grades/:id')
+  @HttpCode(204)
+  @bodyDocs(confirmation)
+  deleteGrade(@Actor() actor: StaffPrincipal, @param('id') id: string, @body(confirmation) _: unknown) {
+    return this.roster.changeLifecycle(actor, 'grade', id, 'delete');
   }
 
   @Get('students')

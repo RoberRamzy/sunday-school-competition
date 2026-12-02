@@ -280,6 +280,11 @@ form .notice { margin-block: .35rem; }
 .field-check input { flex: none; }
 .panel-table { margin-block: .75rem; }
 .data-table td:first-child { width: auto; padding: .58rem .75rem; }
+.data-table .attempt-review-row > td { background: var(--paper); padding: 0; }
+.attempt-review { padding: .9rem clamp(.75rem, 2vw, 1.25rem) 1.15rem; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .attempt-review { position: sticky; inset-inline-start: 0; max-inline-size: calc(100vw - 2.25rem); }
+}
 .question-archived { margin-inline-start: .5rem; font-size: .75rem; }
 .bank-item { grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: .45rem; }
 .grade-choices { display: flex; gap: .3rem .9rem; flex-wrap: wrap; }
