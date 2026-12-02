@@ -31,7 +31,8 @@ export class ResultsService {
 
   private async ranked(tx: Tx, competitionId: string, gradeIds: string[], tiePolicy: TiePolicy) {
     const attempts = await tx.attempt.findMany({
-      where: { competitionId, gradeId: { in: gradeIds }, status: { in: ['SUBMITTED', 'TIMED_OUT'] } }, select: rankingFields,
+      where: { competitionId, gradeId: { in: gradeIds }, status: { in: ['SUBMITTED', 'TIMED_OUT'] }, leaderboardExcluded: false },
+      select: rankingFields,
     });
     return rankAttempts(attempts, tiePolicy);
   }
@@ -60,7 +61,8 @@ export class ResultsService {
           select: { id: true, gradeId: true, displayLabel: true },
         }),
       ]);
-      const ranks = results ? rankAttempts(attempts.filter((attempt) => attempt.status === 'SUBMITTED' || attempt.status === 'TIMED_OUT'), competition.tiePolicy) : undefined;
+      const ranks = results ? rankAttempts(attempts.filter(attempt => !attempt.leaderboardExcluded &&
+        (attempt.status === 'SUBMITTED' || attempt.status === 'TIMED_OUT')), competition.tiePolicy) : undefined;
       const showScores = actor.role === 'SUPER_ADMIN' || !!competition.publishedAt;
       const counts = { notStarted: 0, inProgress: 0, completed: 0, timedOut: 0 };
       const started = new Set(attempts.map((attempt) => attempt.studentId));
@@ -73,7 +75,8 @@ export class ResultsService {
         return {
           studentId: attempt.studentId, gradeId: attempt.gradeId, attemptId: attempt.id as string | null,
           displayLabel: attempt.student.displayLabel, status: attempt.status as string, score,
-          maxScore: attempt.maxScore || null, ...(results ? { rank: ranks?.get(attempt.id) ?? null } : {}),
+          maxScore: attempt.maxScore || null, leaderboardExcluded: attempt.leaderboardExcluded,
+          ...(results ? { rank: ranks?.get(attempt.id) ?? null } : {}),
         };
       });
       for (const student of roster) {
@@ -81,7 +84,7 @@ export class ResultsService {
         counts.notStarted++;
         students.push({
           studentId: student.id, gradeId: student.gradeId, attemptId: null,
-          displayLabel: student.displayLabel, status: 'NOT_STARTED', score: null, maxScore: null,
+          displayLabel: student.displayLabel, status: 'NOT_STARTED', score: null, maxScore: null, leaderboardExcluded: false,
           ...(results ? { rank: null } : {}),
         });
       }
@@ -93,8 +96,9 @@ export class ResultsService {
   async export(actor: StaffPrincipal, id: string, format: 'csv' | 'xlsx') {
     const { students } = await this.report(actor, id, true);
     const rows = [
-      ['Name', 'Grade ID', 'Status', 'Score', 'Maximum score', 'Rank'],
-      ...students.map((row) => [row.displayLabel, row.gradeId, row.status, row.score, row.maxScore, row.rank ?? null]),
+      ['Name', 'Grade ID', 'Status', 'Score', 'Maximum score', 'Rank', 'Competition leaderboard'],
+      ...students.map((row) => [row.displayLabel, row.gradeId, row.status, row.score, row.maxScore, row.rank ?? null,
+        row.leaderboardExcluded ? 'Excluded' : null]),
     ];
     if (format === 'csv') {
       const csv = rows.map((row) => row.map((cell) => {
@@ -107,7 +111,7 @@ export class ResultsService {
     const sheet = workbook.addWorksheet('Results');
     sheet.addRows(rows);
     sheet.getRow(1).font = { bold: true };
-    [36, 40, 24, 12, 18, 12].forEach((width, index) => { sheet.getColumn(index + 1).width = width; });
+    [36, 40, 24, 12, 18, 12, 28].forEach((width, index) => { sheet.getColumn(index + 1).width = width; });
     return Buffer.from(await workbook.xlsx.writeBuffer());
   }
 
@@ -140,10 +144,9 @@ export class ResultsService {
           include: { _count: { select: { questions: true } } },
         });
         let result = null;
-        if (competition.publishedAt && attempt) {
-          const ranks = await this.ranked(tx, competitionId, [gradeId], competition.tiePolicy);
-          const rank = ranks.get(attempt.id);
-          if (rank !== undefined) result = { score: Number(attempt.score), maxScore: attempt.maxScore, rank };
+        if (competition.publishedAt && attempt && (attempt.status === 'SUBMITTED' || attempt.status === 'TIMED_OUT')) {
+          const ranks = attempt.leaderboardExcluded ? null : await this.ranked(tx, competitionId, [gradeId], competition.tiePolicy);
+          result = { score: Number(attempt.score), maxScore: attempt.maxScore, rank: ranks?.get(attempt.id) ?? null };
         }
         const { title, description, instructions, opensAt, closesAt, durationMinutes, timerEnabled } = competition;
         items.push({

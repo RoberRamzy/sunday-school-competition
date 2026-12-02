@@ -1,4 +1,4 @@
-import { Controller, Get, HttpCode, Patch, Post, StreamableFile } from '@nestjs/common';
+import { Controller, Get, HttpCode, Patch, Post, Put, StreamableFile } from '@nestjs/common';
 import { ApiCookieAuth, ApiProduces, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import { Actor, Roles } from '../auth/principal';
@@ -7,8 +7,9 @@ import { body, bodyDocs, empty, param, query } from '../system/input';
 import { AttemptService } from './attempt.service';
 import type { StudentPrincipal } from './attempt.service';
 import {
-  answerInput, sharedCompetitionInput, competitionPatch, exportFilter, reasonInput,
+  answerInput, sharedCompetitionInput, competitionPatch, exportFilter, reasonInput, reopenInput, leaderboardExclusionInput,
 } from './competition.input';
+import { LeaderboardService } from './leaderboard';
 import { CompetitionService } from './competition.service';
 import { ResultsService } from './results.service';
 
@@ -55,6 +56,13 @@ export class CompetitionController {
     return this.competitions.close(actor, id);
   }
 
+  @Post(':id/reopen')
+  @HttpCode(200)
+  @bodyDocs(reopenInput)
+  reopen(@Actor() actor: StaffPrincipal, @param('id') id: string, @body(reopenInput) input: z.infer<typeof reopenInput>) {
+    return this.competitions.reopen(actor, id, input);
+  }
+
   @Post(':id/archive')
   @HttpCode(200)
   @bodyDocs(empty)
@@ -95,7 +103,7 @@ export class CompetitionController {
 @Roles('SUPER_ADMIN', 'SERVANT')
 @Controller('admin/attempts')
 export class StaffAttemptController {
-  constructor(private readonly attempts: AttemptService) {}
+  constructor(private readonly attempts: AttemptService, private readonly leaderboards: LeaderboardService) {}
 
   @Get(':id')
   detail(@Actor() actor: StaffPrincipal, @param('id') id: string) {
@@ -114,6 +122,13 @@ export class StaffAttemptController {
   @bodyDocs(reasonInput)
   replace(@Actor() actor: StaffPrincipal, @param('id') id: string, @body(reasonInput) input: z.infer<typeof reasonInput>) {
     return this.attempts.replace(actor, id, input.reason);
+  }
+
+  @Put(':id/leaderboard-exclusion')
+  @bodyDocs(leaderboardExclusionInput)
+  setLeaderboardExclusion(@Actor() actor: StaffPrincipal, @param('id') id: string,
+    @body(leaderboardExclusionInput) input: z.infer<typeof leaderboardExclusionInput>) {
+    return this.leaderboards.setAttemptExclusion(actor, id, input);
   }
 }
 

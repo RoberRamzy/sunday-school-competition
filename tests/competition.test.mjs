@@ -1,6 +1,103 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {adminSession, api, browser, context, studentFixture, success} from './support.mjs';
+import {adminSession, api, baseURL, browser, context, studentFixture, success} from './support.mjs';
+
+test('staff reopen a competition and remove or restore a score while students keep their private results', async () => {
+  const engine = await browser();
+  const admin = await adminSession(engine);
+  const studentIds = [];
+  let staffPath;
+  try {
+    const participants = [];
+    for (const language of ['en', 'ar']) {
+      const {grade, student, pin, activationCode} = await studentFixture(admin);
+      studentIds.push(student.id);
+      const session = await context(engine, {viewport:{width:390,height:844}});
+      await success(await api(session, '/auth/activate', 'POST', {gradeId:grade.id, studentId:student.id, pin, activationCode}));
+      await session.addCookies([{url:baseURL, name:'sunday-school-language', value:language}]);
+      const page = await session.newPage();
+      participants.push({grade, student, session, page});
+    }
+    const [returning, late] = participants;
+    const title = 'Reopen QA ' + crypto.randomUUID();
+    const items = ['Blue', 'Red'].map(text => ({id:crypto.randomUUID(), text}));
+    const question = {id:crypto.randomUUID(), type:'MCQ', difficulty:'EASY', text:'Select blue.', points:2,
+      items, correctOrder:[items[0].id], sortingMode:'PARTIAL'};
+    const date = offset => new Date(Date.now() + offset);
+    const created = await (await success(await api(admin, '/admin/competitions', 'POST', {
+      title, instructions:'', opensAt:date(-60000).toISOString(), closesAt:date(600000).toISOString(),
+      durationMinutes:10, gradeIds:[returning.grade.id], questions:[question],
+    }))).json();
+    const publicPath = '/leaderboards/' + created.id;
+    const studentPath = '/competitions/' + created.id;
+    staffPath = '/admin/competitions/' + created.id;
+    const staffAction = async (action, data = {}, method = 'POST') => success(await api(admin, staffPath + '/' + action, method, data));
+    await staffAction('activate');
+    const original = await (await success(await api(returning.session, studentPath + '/start', 'POST', {}))).json();
+    await success(await api(returning.session, '/attempts/' + original.id + '/answers', 'POST', {
+      questionId:question.id, itemIds:[items[0].id], advance:true, revision:1,
+    }));
+    await success(await api(returning.session, '/attempts/' + original.id + '/submit', 'POST', {}));
+    await staffAction('close');
+    await staffAction('publish');
+    const settings = await (await staffAction('leaderboard', {scopes:['overall'], tiePolicy:'SCORE_THEN_TIME'}, 'PUT')).json();
+    await staffAction('leaderboard/publish', {revision:settings.revision});
+
+    const staff = await admin.newPage();
+    async function openStaff(section, open) {
+      await staff.goto('/staff');
+      await staff.getByRole('button', {name:section, exact:true}).click();
+      await staff.getByRole('article').filter({hasText:title}).getByRole('button', {name:open, exact:true}).click();
+    }
+    await openStaff('Competitions', 'Open competition');
+    await staff.getByRole('button', {name:'Reopen competition', exact:true}).click();
+    const deadline = date(900000);
+    const localTime = new Date(deadline.getTime() - deadline.getTimezoneOffset() * 60000).toISOString().slice(0,16);
+    await staff.getByLabel('New closing time (local time)').fill(localTime);
+    await staff.getByLabel('Reason', {exact:true}).fill('Students need another day');
+    await staff.getByRole('button', {name:'Confirm reopening'}).click();
+    await staff.getByRole('button', {name:'Close competition', exact:true}).waitFor();
+
+    await late.page.goto(studentPath);
+    await late.page.getByRole('button', {name:'تأكيد وبدء'}).click();
+    await late.page.getByRole('heading', {name:question.text, exact:true}).waitFor();
+    await returning.page.goto(studentPath);
+    await returning.page.getByText(/Score 2 \/ 2/).waitFor();
+    assert.equal(await returning.page.getByRole('button', {name:'Confirm and start'}).count(), 0);
+
+    const viewer = await context(engine);
+    const board = await viewer.newPage();
+    await board.goto(publicPath);
+    await board.getByText('Provisional', {exact:true}).waitFor();
+    const rowName = board.getByText(returning.student.displayLabel, {exact:true});
+    await rowName.waitFor();
+
+    await admin.addCookies([{url:new URL(staff.url()).origin, name:'sunday-school-language', value:'ar'}]);
+    await openStaff('المسابقات', 'عرض المسابقة');
+    const review = staff.getByRole('row').filter({hasText:returning.student.displayLabel}).getByRole('button', {name:'مراجعة'});
+    await review.click();
+    await staff.getByRole('button', {name:'السماح بمحاولة بديلة'}).waitFor();
+    const removal = 'إزالة من لوحة ترتيب المسابقة';
+    await staff.getByRole('button', {name:removal, exact:true}).click();
+    await staff.getByLabel('السبب', {exact:true}).fill('استبعاد بعد المراجعة');
+    await staff.getByRole('button', {name:removal, exact:true}).click();
+    await staff.getByText('مستبعد من لوحة ترتيب المسابقة', {exact:true}).waitFor();
+    await rowName.waitFor({state:'hidden', timeout:20000});
+
+    await returning.page.reload();
+    await returning.page.getByText('Score 2 / 2', {exact:true}).waitFor();
+    await review.click();
+    const restore = 'إعادة إلى لوحة ترتيب المسابقة';
+    await staff.getByRole('button', {name:restore, exact:true}).click();
+    await staff.getByLabel('السبب', {exact:true}).fill('إعادة بعد التحقق');
+    await staff.getByRole('button', {name:restore, exact:true}).click();
+    await rowName.waitFor({timeout:20000});
+  } finally {
+    if (staffPath) await api(admin, staffPath, 'DELETE', {confirmation:'DELETE'});
+    for (const id of studentIds) await api(admin, '/admin/students/' + id, 'DELETE', {confirmation:'DELETE'});
+    await engine.close();
+  }
+});
 
 test('fixed grade quiz resumes, saves through a theme change, and ranks only after publication', async () => {
   const engine = await browser();

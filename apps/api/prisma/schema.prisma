@@ -225,6 +225,7 @@ model Competition {
   hasStarted      Boolean            @default(false)
   status          CompetitionStatus  @default(DRAFT)
   publishedAt     DateTime?          @db.Timestamptz(3)
+  reopenedAt      DateTime?          @db.Timestamptz(3)
   sharedQuestions Boolean            @default(false)
   ownedQuestions  Question[]
   leaderboardTiePolicy TiePolicy?
@@ -277,6 +278,7 @@ model Attempt {
   replacesAttempt   Attempt?          @relation("Replacement", fields: [replacesAttemptId], references: [id])
   replacement       Attempt?          @relation("Replacement")
   status            AttemptStatus
+  leaderboardExcluded Boolean        @default(false)
   startedAt         DateTime?         @db.Timestamptz(3)
   expiresAt         DateTime?         @db.Timestamptz(3)
   timerEnabled      Boolean           @default(true)

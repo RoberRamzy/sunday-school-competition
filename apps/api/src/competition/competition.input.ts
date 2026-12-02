@@ -40,4 +40,6 @@ export const answerInput = z.strictObject({
   questionId: z.uuid(), itemIds: z.array(z.uuid()).max(30), advance: z.boolean(), revision: z.number().int().min(1).max(2147483647),
 });
 export const reasonInput = z.strictObject({ reason: z.string().trim().min(1).max(1000) });
+export const reopenInput = reasonInput.extend({ closesAt: z.iso.datetime() });
+export const leaderboardExclusionInput = reasonInput.extend({ excluded: z.boolean() });
 export const exportFilter = z.strictObject({ format: z.enum(['csv', 'xlsx']) });

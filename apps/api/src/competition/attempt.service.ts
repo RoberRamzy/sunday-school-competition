@@ -279,7 +279,7 @@ export class AttemptService {
     };
   }
 
-  private async staffAttempt<T>(
+  async withStaffAttempt<T>(
     actor: StaffPrincipal,
     id: string,
     handle: (tx: Tx, attempt: Attempt, now: Date, competition: Competition) => Promise<T>,
@@ -299,7 +299,7 @@ export class AttemptService {
   }
 
   async detail(actor: StaffPrincipal, id: string) {
-    return this.staffAttempt(actor, id, async (tx, attempt, now, competition) => {
+    return this.withStaffAttempt(actor, id, async (tx, attempt, now, competition) => {
       const canReplace = effectiveStatus(competition, now) === 'ACTIVE' && !attempt.replacesAttemptId &&
         Boolean(attempt.startedAt) && attempt.status !== 'INVALIDATED';
       const events = await tx.auditLog.findMany({
@@ -317,14 +317,14 @@ export class AttemptService {
   }
 
   async flag(actor: StaffPrincipal, id: string, reason: string) {
-    return this.staffAttempt(actor, id, async (tx, attempt) => {
+    return this.withStaffAttempt(actor, id, async (tx, attempt) => {
       const event = await audit(tx, actor, 'ATTEMPT_FLAGGED', { attemptId: id, competitionId: attempt.competitionId, reason });
       return { id: event.id };
     });
   }
 
   async replace(actor: StaffPrincipal, id: string, reason: string) {
-    return this.staffAttempt(actor, id, async (tx, attempt, now, competition) => {
+    return this.withStaffAttempt(actor, id, async (tx, attempt, now, competition) => {
       if (attempt.replacesAttemptId) throw new ConflictException('A replacement cannot receive another replacement');
       const existing = await tx.attempt.findUnique({ where: { replacesAttemptId: id } });
       if (existing) return { id: existing.id, status: existing.status };

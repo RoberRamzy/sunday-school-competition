@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { api, errorText, json, type Grade, type Language, type Translate } from "../api";
 import { displayDate, statusText, type StaffCompetition } from "../competition";
 import { CompetitionEditor } from "./competition-editor";
@@ -10,7 +10,7 @@ import { AdminLeaderboard } from "./leaderboard";
 import { CompetitionMonitor } from "./competition-monitor";
 import { Icon } from "./ui-icon";
 
-type Action = "activate" | "close" | "publish" | "archive";
+type Action = "activate" | "close" | "reopen" | "publish" | "archive";
 
 export function StaffCompetitions({ admin, language, t }: { admin: boolean; language: Language; t: Translate }) {
   const [competitions, setCompetitions] = useState<StaffCompetition[] | null>(null);
@@ -23,6 +23,7 @@ export function StaffCompetitions({ admin, language, t }: { admin: boolean; lang
   const [action, setAction] = useState<Action | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState("");
   const [shareStatus, setShareStatus] = useState<"copied" | "failed" | null>(null);
 
   const load = useCallback(async () => {
@@ -82,12 +83,25 @@ export function StaffCompetitions({ admin, language, t }: { admin: boolean; lang
     }
   }
 
-  async function runAction() {
+  async function runAction(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
     if (!detail || !action) return;
+    setActionError("");
+    let payload;
+    if (action === "reopen") {
+      const form = new FormData(event.currentTarget);
+      const deadline = new Date(String(form.get("closesAt") ?? ""));
+      const reason = String(form.get("reason") ?? "").trim();
+      if (!reason || !Number.isFinite(deadline.getTime()) || deadline.getTime() <= Date.now()) {
+        setActionError(t("Enter a future closing time and a reason.", "أدخل وقت إغلاق في المستقبل وسبب إعادة الفتح."));
+        return;
+      }
+      payload = { closesAt: deadline.toISOString(), reason };
+    }
     setBusy(true);
     setError(null);
     try {
-      await api(`/admin/competitions/${detail.id}/${action}`, json("POST"));
+      await api(`/admin/competitions/${detail.id}/${action}`, json("POST", payload));
       setDetail(await api<StaffCompetition>(`/admin/competitions/${detail.id}`));
       setAction(null);
       await load();
@@ -101,12 +115,14 @@ export function StaffCompetitions({ admin, language, t }: { admin: boolean; lang
   const actionText: Record<Action, string> = {
     activate: t("Activate competition", "تفعيل المسابقة"),
     close: t("Close competition", "إغلاق المسابقة"),
+    reopen: t("Reopen competition", "إعادة فتح المسابقة"),
     publish: t("Publish results", "نشر النتائج"),
     archive: t("Archive competition", "أرشفة المسابقة"),
   };
   const actionHelp: Record<Action, string> = {
     activate: t("Students can start when the competition opens. The question set locks after the first attempt starts.", "يمكن للطلاب البدء عند فتح المسابقة. تُقفل مجموعة الأسئلة بعد بدء أول محاولة."),
     close: t("Closing ends access and finalizes any outstanding attempts.", "يُنهي الإغلاق الوصول إلى المسابقة ويُتم المحاولات الجارية."),
+    reopen: t("Students who never started can join. For students who already tried, authorize a replacement from their attempt review.", "يمكن للطلاب الذين لم يبدأوا المشاركة. ولمن سبق له المحاولة، يمكنك السماح بمحاولة بديلة من شاشة مراجعة المحاولة."),
     publish: t("Students and assigned servants will be able to view their results.", "سيتمكن الطلاب والخدام المعيّنون من الاطلاع على نتائجهم."),
     archive: t("Archiving takes the competition off the available list. Students who attempted it can still see its published results.", "تزيل الأرشفة المسابقة من قائمة المسابقات المتاحة. يمكن لمن شارك الاطلاع على نتائجه المنشورة."),
   };
@@ -143,19 +159,29 @@ export function StaffCompetitions({ admin, language, t }: { admin: boolean; lang
           <button className="button" type="button" disabled={busy} onClick={edit}>{t("Edit competition", "تعديل المسابقة")}</button>
           {detail.status === "DRAFT" && <button className="button primary" type="button" disabled={busy} onClick={() => setAction("activate")}>{actionText.activate}</button>}
           {playable && <button className="button" type="button" disabled={busy} onClick={() => setAction("close")}>{actionText.close}</button>}
+          {detail.status === "CLOSED" && <button className="button" type="button" disabled={busy} aria-expanded={action === "reopen"} onClick={() => { setActionError(""); setAction("reopen"); }}>{actionText.reopen}</button>}
           {(detail.status === "CLOSED" || detail.status === "ARCHIVED") && !detail.publishedAt && <button className="button primary" type="button" disabled={busy} onClick={() => setAction("publish")}>{actionText.publish}</button>}
           {detail.status === "CLOSED" && <button className="button" type="button" disabled={busy} onClick={() => setAction("archive")}>{actionText.archive}</button>}
           <button className="button danger" type="button" disabled={busy} onClick={() => setDeleting(true)}>{t("Delete competition", "حذف المسابقة")}</button>
           {detail.publishedAt && <span className="status" data-status="ACTIVE">{t("Published", "منشورة")}</span>}
         </div>}
         {!canManage && <p className="note">{t("Managing this competition requires access to every eligible grade.", "تتطلّب إدارة هذه المسابقة صلاحية الوصول إلى جميع الصفوف المؤهلة.")}</p>}
-        {action && <div className="submit-confirm">
+        {action && <form className="submit-confirm form-stack" onSubmit={runAction} key={action}>
           <p>{actionHelp[action]}</p>
+          {action === "reopen" && <>
+            <label>{t("New closing time (local time)", "وقت الإغلاق الجديد (بالتوقيت المحلي)")}
+              <input name="closesAt" type="datetime-local" required disabled={busy}/>
+            </label>
+            <label>{t("Reason", "السبب")}
+              <textarea name="reason" rows={3} maxLength={500} required disabled={busy} dir="auto"/>
+            </label>
+            {actionError && <p role="alert" className="notice error">{actionError}</p>}
+          </>}
           <div className="record-actions">
-            <button className="button primary" type="button" disabled={busy} onClick={runAction}>{busy ? t("Please wait…", "يرجى الانتظار…") : t("Confirm", "تأكيد")}</button>
+            <button className="button primary" type="submit" disabled={busy}>{busy ? t("Please wait…", "يرجى الانتظار…") : action === "reopen" ? t("Confirm reopening", "تأكيد إعادة الفتح") : t("Confirm", "تأكيد")}</button>
             <button className="button" type="button" disabled={busy} onClick={() => setAction(null)}>{t("Cancel", "إلغاء")}</button>
           </div>
-        </div>}
+        </form>}
       </article>
       {(canManage || detail.status !== "DRAFT") && <>
         {canManage && <nav className="record-actions" aria-label={t("Competition dashboard", "لوحة المسابقة")}>
@@ -163,7 +189,7 @@ export function StaffCompetitions({ admin, language, t }: { admin: boolean; lang
           <button className="button" type="button" aria-pressed={showLeaderboard} onClick={() => setShowLeaderboard(true)}>{t("Leaderboards", "لوحات الترتيب")}</button>
         </nav>}
         {canManage && showLeaderboard ? <AdminLeaderboard key={detail.id} id={detail.id} t={t}/> :
-          <>{detail.status !== "DRAFT" && <CompetitionMonitor key={detail.id} competition={detail} grades={grades} admin={admin} language={language} t={t}/>}</>}
+          <>{detail.status !== "DRAFT" && <CompetitionMonitor key={`${detail.id}:${detail.status}`} competition={detail} grades={grades} admin={admin} language={language} t={t}/>}</>}
       </>}
     </> : competitions === null ? !error && <p role="status">{t("Loading competitions…", "جارٍ تحميل المسابقات…")}</p>
     : competitions.length ? <div className="competition-list">{competitions.map((item) => <article className="panel competition-card" key={item.id}>

@@ -7,7 +7,7 @@ import { AttemptService, lockCompetition } from './attempt.service';
 import {
   category, competitionInfo, CompetitionInput, databaseTime, effectiveStatus, gradeSelections, requireCompetitionManagement, snapshot, validateQuestion, validateSetup,
 } from './competition-data';
-import { competitionPatch, snapshotInput } from './competition.input';
+import { competitionPatch, reopenInput, snapshotInput } from './competition.input';
 import { LeaderboardService } from './leaderboard';
 
 @Injectable()
@@ -52,7 +52,7 @@ export class CompetitionService {
         tx.attempt.count({ where: { competitionId: id, startedAt: { not: null } } }),
         tx.attempt.count({ where: { competitionId: id, status: { in: ['SUBMITTED', 'TIMED_OUT'] } } }),
       ]);
-      const quizLocked = row.hasStarted || started > 0 || ['CLOSED', 'ARCHIVED'].includes(info.status);
+      const quizLocked = row.hasStarted || row.reopenedAt !== null || started > 0 || ['CLOSED', 'ARCHIVED'].includes(info.status);
       if (quizLocked) {
         const frozen = row.grades.flatMap(grade => grade.questions.flatMap(link => {
           const parsed = snapshotInput.safeParse(link.snapshot);
@@ -89,7 +89,7 @@ export class CompetitionService {
           current = await lockCompetition(tx, id, true);
           await requireCompetitionManagement(tx, actor, id);
           const now = await databaseTime(tx);
-          if (answerKeys || current.hasStarted || ['CLOSED', 'ARCHIVED'].includes(effectiveStatus(current, now)) ||
+          if (answerKeys || current.hasStarted || current.reopenedAt || ['CLOSED', 'ARCHIVED'].includes(effectiveStatus(current, now)) ||
               await tx.attempt.count({ where: { competitionId: id, startedAt: { not: null } } })) {
             return this.saveRestricted(tx, actor, current, input, now);
           }
@@ -336,6 +336,38 @@ export class CompetitionService {
             include: { grades: gradeSelections },
           });
       if (!wasClosed) await audit(tx, actor, 'COMPETITION_CLOSED', { competitionId: id });
+      return competitionInfo(row, now);
+    }, { timeout: 30000 });
+  }
+
+  async reopen(actor: StaffPrincipal, id: string, input: z.infer<typeof reopenInput>) {
+    return this.db.$transaction(async tx => {
+      await lockStaff(tx, actor);
+      const competition = await lockCompetition(tx, id, true);
+      await requireCompetitionManagement(tx, actor, id);
+      const now = await databaseTime(tx);
+      const closesAt = new Date(input.closesAt);
+      if (closesAt <= now) throw new BadRequestException('Choose a closing time in the future');
+      const status = effectiveStatus(competition, now);
+      if (status === 'ACTIVE' && competition.reopenedAt && competition.closesAt.getTime() === closesAt.getTime()) {
+        const row = await tx.competition.findUniqueOrThrow({ where: { id }, include: { grades: gradeSelections } });
+        return competitionInfo(row, now);
+      }
+      if (status !== 'CLOSED') throw new ConflictException('Only closed competitions can be reopened');
+
+      await this.attempts.reconcileScope(tx, { competitionId: id }, now);
+      const row = await tx.competition.update({
+        where: { id },
+        data: {
+          status: 'ACTIVE', closesAt, reopenedAt: now,
+          opensAt: competition.opensAt > now ? now : undefined,
+        },
+        include: { grades: gradeSelections },
+      });
+      await this.leaderboards.refreshPublished(tx, id);
+      await audit(tx, actor, 'COMPETITION_REOPENED', {
+        competitionId: id, reason: input.reason, previousClosesAt: competition.closesAt.toISOString(), closesAt: closesAt.toISOString(),
+      });
       return competitionInfo(row, now);
     }, { timeout: 30000 });
   }

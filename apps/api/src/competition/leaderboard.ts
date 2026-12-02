@@ -10,7 +10,7 @@ import { Database } from '../database/database.module';
 import { body, bodyDocs, param } from '../system/input';
 import { AttemptService, lockCompetition } from './attempt.service';
 import { databaseTime, effectiveStatus, gradeSelections, requireCompetitionManagement } from './competition-data';
-import { snapshotInput } from './competition.input';
+import { leaderboardExclusionInput, snapshotInput } from './competition.input';
 import { denseRanking } from './ranking';
 
 const settings = z.strictObject({
@@ -20,6 +20,10 @@ const settings = z.strictObject({
 const revisionInput = z.strictObject({ revision: z.string().regex(/^[a-f0-9]{64}$/) });
 const overallVisibility = z.strictObject({ published: z.boolean() });
 type Settings = z.infer<typeof settings>;
+
+function isProvisional(competition: Competition, now: Date) {
+  return !competition.publishedAt || (competition.reopenedAt !== null && effectiveStatus(competition, now) === 'ACTIVE');
+}
 
 const standing = z.object({ rank: z.number(), grade: z.string(), score: z.number(), maxScore: z.number() });
 const savedPublication = z.object({
@@ -64,7 +68,7 @@ export class LeaderboardService {
       (signatures[0] !== null && signatures.every(signature => signature === signatures[0])));
     const gradeNames = new Map(grades.map(g => [g.gradeId, g.grade.name]));
     const attempts = await tx.attempt.findMany({
-      where: { competitionId: competition.id, status: { in: ['SUBMITTED', 'TIMED_OUT'] } },
+      where: { competitionId: competition.id, status: { in: ['SUBMITTED', 'TIMED_OUT'] }, leaderboardExcluded: false },
       select: { studentId: true, gradeId: true, score: true, maxScore: true, startedAt: true, finishedAt: true,
         student: { select: { fullName: true } } },
     });
@@ -82,7 +86,7 @@ export class LeaderboardService {
         })),
     }));
     const publicBoards = boards.filter(board => competition.leaderboardScopes.includes(board.scope));
-    const publication = { title: competition.title, boards: publicBoards, provisional: !competition.publishedAt };
+    const publication = { title: competition.title, boards: publicBoards, provisional: isProvisional(competition, now) };
     const config = [competition.id, competition.title, tiePolicy, competition.leaderboardScopes, overallAvailable];
     const revision = createHash('sha256').update(JSON.stringify([
       config, effectiveStatus(competition, now) === 'ACTIVE' ? null : publication,
@@ -158,6 +162,22 @@ export class LeaderboardService {
     await tx.competition.update({ where: { id }, data: { publicLeaderboard: publication } });
   }
 
+  setAttemptExclusion(actor: StaffPrincipal, id: string, { excluded, reason }: z.infer<typeof leaderboardExclusionInput>) {
+    return this.attempts.withStaffAttempt(actor, id, async (tx, attempt) => {
+      if (attempt.status !== 'SUBMITTED' && attempt.status !== 'TIMED_OUT') {
+        throw new ConflictException('Only completed attempts can be removed or restored');
+      }
+      if (attempt.leaderboardExcluded !== excluded) {
+        await tx.attempt.update({ where: { id }, data: { leaderboardExcluded: excluded } });
+        await this.refreshPublished(tx, attempt.competitionId);
+        await audit(tx, actor, excluded ? 'COMPETITION_SCORE_EXCLUDED' : 'COMPETITION_SCORE_RESTORED', {
+          attemptId: id, competitionId: attempt.competitionId, reason,
+        });
+      }
+      return { leaderboardExcluded: excluded };
+    }, true);
+  }
+
   private async readPublication(tx: Prisma.TransactionClient,
     competition: Pick<Competition, 'id' | 'publicLeaderboard' | 'leaderboardAliasKey'>) {
     const parsed = savedPublication.safeParse(competition.publicLeaderboard);
@@ -194,7 +214,7 @@ export class LeaderboardService {
       const now = await databaseTime(tx);
       await this.attempts.reconcileScope(tx, { competitionId: id }, now);
       const legacy = await this.readPublication(tx, competition);
-      if (legacy) return { ...legacy, provisional: !competition.publishedAt };
+      if (legacy) return { ...legacy, provisional: isProvisional(competition, now) };
       return (await this.view(tx, competition, now)).publication;
     }, { timeout: 30000 });
   }

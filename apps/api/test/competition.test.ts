@@ -378,7 +378,132 @@ test('exact sorting awards zero for a partial order, and skipped questions stay 
 type Standing = { rank: number; grade: string; score: number; maxScore: number; name: string };
 type Board = { scope: string; rows: Standing[] };
 type Leaderboard = { overallAvailable: boolean; boards: Board[]; scopes: string[]; published: boolean;
-  revision: string; publication: { title: string; boards: Board[] } };
+  revision: string; publication: { title: string; boards: Board[]; provisional: boolean } };
+
+test('reopening preserves expired attempts and admits first starts and authorized replacements', { skip: !databaseUrl }, async () => {
+  const { draft } = await fixtures();
+  const id = await makeCompetition({ ...draft, durationMinutes: 2 });
+  const path = `/admin/competitions/${id}`;
+  const start = (cookie: string) => ok<ResponseState>(request(`/competitions/${id}/start`, cookie, {}));
+  const { id: original } = await start(students[0].cookie);
+  const oldDeadline = await forceDeadline(original);
+  await db.competition.update({ where: { id }, data: { closesAt: oldDeadline } });
+
+  const reopen = (closesAt: string, cookie = admin) => request(path + '/reopen', cookie, { closesAt, reason: 'Late participation' });
+  const newDeadline = minute(8);
+  assert.equal((await reopen(newDeadline, servant)).status, 403);
+  assert.equal((await reopen(newDeadline, students[0].cookie)).status, 403);
+  assert.equal((await reopen(minute(-1))).status, 400);
+  const reopened = await Promise.all([ok<{ status: string; closesAt: string }>(reopen(newDeadline)), ok(reopen(newDeadline))]);
+  assert.deepEqual(reopened[0], reopened[1]);
+  assert.equal(reopened[0].status, 'ACTIVE');
+  assert.equal(reopened[0].closesAt, newDeadline);
+  assert.equal((await reopen(minute(9))).status, 409);
+  assert.equal(await db.auditLog.count({
+    where: { eventType: 'COMPETITION_REOPENED', metadataJson: { path: ['competitionId'], equals: id } },
+  }), 1);
+  const timedOut = await db.attempt.findUniqueOrThrow({ where: { id: original } });
+  assert.equal(timedOut.status, 'TIMED_OUT');
+  assert.deepEqual(timedOut.finishedAt, oldDeadline);
+  const previous = await start(students[0].cookie);
+  assert.equal(previous.id, original);
+  assert.equal(previous.status, 'TIMED_OUT');
+
+  const firstStart = await start(students[1].cookie);
+  const firstRow = await db.attempt.findUniqueOrThrow({ where: { id: firstStart.id } });
+  assert.equal(Date.parse(firstStart.expiresAt), firstRow.startedAt!.getTime() + 120000);
+  const replacement = await ok<{ id: string }>(request(`/admin/attempts/${original}/authorize-replacement`, admin, { reason: 'Connection lost' }));
+  await ok(request(path, admin, { timerEnabled: false }, 'PATCH'));
+  const fresh = await start(students[0].cookie);
+  assert.equal(fresh.id, replacement.id);
+  assert.equal(fresh.expiresAt, newDeadline);
+  assert.equal((await db.attempt.findUniqueOrThrow({ where: { id: firstStart.id } })).expiresAt!.toISOString(), firstStart.expiresAt);
+  assert.equal((await request(`/admin/attempts/${fresh.id}/authorize-replacement`, admin, { reason: 'Second replacement' })).status, 409);
+
+  await ok(request(path + '/close', admin, {}));
+  await ok(reopen(minute(10)));
+  assert.equal((await start(students[0].cookie)).status, 'TIMED_OUT');
+  await ok(request(path + '/close', admin, {}));
+  await ok(request(path + '/archive', admin, {}));
+  assert.equal((await reopen(minute(10))).status, 409);
+});
+
+test('competition score exclusions rerank published boards without changing cumulative scores or attempts', { skip: !databaseUrl }, async () => {
+  const { draft } = await fixtures();
+  const id = await makeCompetition(draft);
+  const path = `/admin/competitions/${id}`;
+  const boardPath = path + '/leaderboard';
+  const publicPath = `/leaderboards/${id}`;
+  const startedAt = new Date(minute(-0.5));
+  const finishedAt = new Date(startedAt.getTime() + 1000);
+  const [first, tied, lower] = await Promise.all([0, 1, 2].map(index => db.attempt.create({ data: {
+    competitionId: id, studentId: students[index].id, gradeId,
+    status: 'SUBMITTED', startedAt, finishedAt, submittedAt: finishedAt, expiresAt: new Date(minute(5)),
+    score: index === 2 ? 1 : 2, maxScore: 7,
+  } })));
+  await ok(request(path + '/close', admin, {}));
+  await ok(request(path + '/publish', admin, {}));
+  const configured = await ok<Leaderboard>(request(boardPath, admin, { scopes: ['overall', gradeId], tiePolicy: 'SCORE_THEN_TIME' }, 'PUT'));
+  await ok(request(boardPath + '/publish', admin, { revision: configured.revision }));
+  const publicBoard = () => ok<Leaderboard['publication']>(request(publicPath));
+  const original = await publicBoard();
+  assert.deepEqual(original.boards.map(board => board.rows.map(row => row.rank)), [[1, 1, 2], [1, 1, 2]]);
+
+  const cumulative = () => ok<Leaderboard['publication']>(request('/admin/leaderboards/all', admin));
+  const overallBefore = await cumulative();
+  const exclusionPath = `/admin/attempts/${first.id}/leaderboard-exclusion`;
+  const change = (excluded: boolean, cookie = admin) => request(exclusionPath, cookie, { excluded, reason: 'Review completed' }, 'PUT');
+  assert.equal((await change(true, servant)).status, 403);
+  assert.equal((await change(true, students[0].cookie)).status, 403);
+  assert.equal((await request(exclusionPath, admin, { excluded: true, reason: ' ' }, 'PUT')).status, 400);
+
+  // A legacy publication is refreshed as part of the same transaction as the exclusion.
+  const competition = await db.competition.findUniqueOrThrow({ where: { id } });
+  const alias = 'Player ' + createHmac('sha256', competition.leaderboardAliasKey).update(first.studentId).digest('hex').slice(0, 20).toUpperCase();
+  await db.competition.update({ where: { id }, data: { publicLeaderboard: {
+    ...original, boards: original.boards.map(board => ({ ...board,
+      rows: board.rows.map(({ name, ...row }) => name === 'Student 0' ? { ...row, alias } : { ...row, name }),
+    })),
+  } } });
+  await Promise.all([ok(change(true)), ok(change(true))]);
+  const excluded = await publicBoard();
+  assert.deepEqual(excluded.boards.map(board => board.rows.map(row => [row.name, row.rank])),
+    [[['Student 1', 1], ['Student 2', 2]], [['Student 1', 1], ['Student 2', 2]]]);
+  assert.deepEqual((await cumulative()).boards, overallBefore.boards);
+  const result = await ok<{ result: unknown }>(request(`/student/competitions/${id}`, students[0].cookie));
+  assert.deepEqual(result.result, { score: 2, maxScore: 7, rank: null });
+  const report = await ok<{ students: { attemptId: string; leaderboardExcluded: boolean; score: number; rank: number | null }[] }>(
+    request(path + '/results', admin));
+  const row = report.students.find(student => student.attemptId === first.id)!;
+  assert.equal(row.leaderboardExcluded, true);
+  assert.equal(row.score, 2);
+  assert.equal(row.rank, null);
+  assert.equal(report.students.find(student => student.attemptId === tied.id)?.rank, 1);
+  assert.equal(report.students.find(student => student.attemptId === lower.id)?.rank, 2);
+  const exported = await request(path + '/results/export?format=csv', admin);
+  assert.equal(exported.status, 200);
+  assert.match(await exported.text(), /"Student 0","[^"]+","SUBMITTED","2","7","","Excluded"/);
+  const auditCount = await db.auditLog.count({
+    where: { eventType: 'COMPETITION_SCORE_EXCLUDED', metadataJson: { path: ['attemptId'], equals: first.id } },
+  });
+  assert.equal(auditCount, 1);
+
+  const newDeadline = minute(5);
+  await ok(request(path + '/reopen', admin, { closesAt: newDeadline, reason: 'Late entry' }));
+  assert.equal((await publicBoard()).provisional, true);
+  const late = await ok<ResponseState>(request(`/competitions/${id}/start`, students[3].cookie, {}));
+  const earlyToggle = await request(`/admin/attempts/${late.id}/leaderboard-exclusion`, admin, { excluded: true, reason: 'Too early' }, 'PUT');
+  assert.equal(earlyToggle.status, 409);
+  await ok(request(`/attempts/${late.id}/submit`, students[3].cookie, {}));
+  assert.ok((await publicBoard()).boards[0].rows.some(row => row.name === 'Student 3'));
+  await ok(change(false));
+  assert.equal((await publicBoard()).boards[0].rows.find(row => row.name === 'Student 0')?.rank, 1);
+  const restored = await db.attempt.findUniqueOrThrow({ where: { id: first.id } });
+  assert.equal(restored.leaderboardExcluded, false);
+  assert.deepEqual(restored.finishedAt, finishedAt);
+  await ok(request(path + '/close', admin, {}));
+  assert.equal((await publicBoard()).provisional, false);
+});
 
 test('shared draft questions and dense overall and grade leaderboards use explicit publication', { skip: !databaseUrl }, async () => {
   const items = ['Blue', 'Red'].map(text => ({ id: randomUUID(), text }));
@@ -742,6 +867,12 @@ test('isolated group staff can publish live boards, replace attempts, and safely
   const ended = await db.attempt.findUniqueOrThrow({ where: { id: first.id } });
   assert.equal((await ok<Leaderboard['publication']>(request(publicPath))).boards[0].rows[0].score, 3);
   assert.equal((await ok<Leaderboard['publication']>(request(groupOverall))).boards[0].rows[0].score, 3);
+  const exclusionPath = '/admin/attempts/' + first.id + '/leaderboard-exclusion';
+  assert.equal((await request(exclusionPath, servant, { excluded: true, reason: 'Wrong group' }, 'PUT')).status, 403);
+  await ok(request(exclusionPath, groupServant, { excluded: true, reason: 'Review' }, 'PUT'));
+  assert.equal((await ok<Leaderboard['publication']>(request(publicPath))).boards[0].rows.length, 0);
+  assert.equal((await ok<Leaderboard['publication']>(request(groupOverall))).boards[0].rows[0].score, 3);
+  await ok(request(exclusionPath, groupServant, { excluded: false, reason: 'Review resolved' }, 'PUT'));
   assert.ok(!(await ok<Leaderboard>(request('/admin/leaderboards/all', servant))).boards[0].rows.some(row => row.name === actor.fullName));
   assert.equal((await ok<{ result: unknown }>(request('/student/competitions/' + id, firstCookie))).result, null);
 
@@ -757,6 +888,7 @@ test('isolated group staff can publish live boards, replace attempts, and safely
   assert.equal((await db.attempt.findUniqueOrThrow({ where: { id: future.id } })).expiresAt!.toISOString(), future.expiresAt);
   assert.deepEqual((await ok<Leaderboard['publication']>(request(groupOverall))).boards[0].rows.map(row => row.score), [3, 0]);
 
+  await ok(request(exclusionPath, groupServant, { excluded: true, reason: 'Pending replacement' }, 'PUT'));
   assert.equal((await request('/admin/attempts/' + first.id + '/authorize-replacement', servant, { reason: 'Wrong group' })).status, 403);
   const { id: replacement } = await ok<{ id: string }>(request('/admin/attempts/' + first.id + '/authorize-replacement', groupServant, { reason: 'Connectivity issue' }));
   assert.equal((await ok<Leaderboard['publication']>(request(publicPath))).boards[0].rows.length, 1);
@@ -767,6 +899,7 @@ test('isolated group staff can publish live boards, replace attempts, and safely
   const startedAt = new Date(deadline.getTime() - 1_002);
   await db.attempt.update({ where: { id: retry.id }, data: { startedAt } });
   await db.attempt.update({ where: { id: future.id }, data: { startedAt, finishedAt: new Date(deadline.getTime() - 1) } });
+  assert.equal((await ok<Leaderboard['publication']>(request(publicPath))).boards[0].rows.length, 2);
   let finalRows = (await ok<Leaderboard['publication']>(request(groupOverall))).boards[0].rows;
   assert.deepEqual(finalRows.map(({ rank, name }) => [rank, name]), [[1, next.fullName], [2, actor.fullName]]);
   await db.attempt.update({ where: { id: future.id }, data: { finishedAt: deadline } });
@@ -781,6 +914,9 @@ test('isolated group staff can publish live boards, replace attempts, and safely
   assert.equal((await ok<Leaderboard['publication']>(request(groupOverall))).boards[0].rows.length, 0);
   await ok(request(path + '/publish', groupServant, {}));
   assert.equal((await ok<Leaderboard['publication']>(request(groupOverall))).boards[0].rows.length, 2);
+  const reopen = { closesAt: minute(5), reason: 'Approved late entry' };
+  assert.equal((await request(path + '/reopen', admin, reopen)).status, 404);
+  assert.equal((await ok<{ status: string }>(request(path + '/reopen', groupServant, reopen))).status, 'ACTIVE');
   await ok(request('/admin/leaderboards/all', groupServant, { published: false }, 'PUT'));
   assert.equal((await request(groupOverall)).status, 404);
 });

@@ -128,8 +128,12 @@ export function Student({ principal, language, t, competitionId }: {
 }
 
 function CompetitionResult({ competition, t }: { competition: StudentCompetition; t: Translate }) {
+  const { result } = competition;
   return <>
-    {competition.result ? <p className="notice success">{t(`Score ${competition.result.score} / ${competition.result.maxScore} · Rank ${competition.result.rank}`, `النتيجة ${competition.result.score} / ${competition.result.maxScore} · الترتيب ${competition.result.rank}`)}</p>
+    {result ? <p className="notice success">
+      {t(`Score ${result.score} / ${result.maxScore}`, `النتيجة ${result.score} / ${result.maxScore}`)}
+      {result.rank !== null && t(` · Rank ${result.rank}`, ` · الترتيب ${result.rank}`)}
+    </p>
       : completed(competition) && <p className="note">{t("Results will appear here when they are published.", "ستظهر النتائج هنا بعد نشرها.")}</p>}
     {competition.leaderboardPublished && <div><Link className="link-button" href={`/leaderboards/${competition.id}`} prefetch={false}>{t("Competition leaderboard", "لوحة ترتيب المسابقة")}</Link></div>}
   </>;
